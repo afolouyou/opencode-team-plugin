@@ -5,7 +5,7 @@
 //
 //   team_send       deliver a message to another session — a ses_… ID,
 //                   'parent', 'siblings', 'children', or a hierarchy verb
-//                   ('up'/'down'/'peers') — with MESSAGE/WARNING/URGENT
+//                   ('up'/'down'/'peers') — with MESSAGE/URGENT
 //                   priority and an optional wake flag.
 //   team_query      list | read | status | wait over other sessions.
 //   team_spawn      create a persistent root or child, optionally in a new
@@ -393,10 +393,9 @@ export default Plugin.define({
         name: "send",
         description:
           "Send a message to another agent session. The message is delivered as durable input. " +
-          "`priority` selects when: 'MESSAGE' (default) after the target's current run ends (waking idle sessions); " +
-          "'WARNING' at the target's next safe step boundary, after its current tool calls, without stopping its run; " +
+          "`priority` selects when: 'MESSAGE' (default) at the target's next safe step boundary, after its current tool calls, without stopping its run; " +
           "'URGENT' interrupts the target's active run first, then delivers and starts a fresh run. " +
-          "`wake: false` admits without starting a run (delivered on the target's next run). " +
+          "`wake: false` admits without starting an idle session; a running target still receives it at the next step boundary. " +
           "Hierarchy targets: 'up' (nearest lower-level ancestor), 'down' (direct reports with a higher level), 'peers' (same-level siblings).",
         input: {
           type: "object",
@@ -412,14 +411,13 @@ export default Plugin.define({
               type: "string",
               enum: [...PRIORITIES],
               description:
-                "When the target reads it. 'MESSAGE' (default): after the current run ends — normal requests and results. " +
-                "'WARNING': at the next step boundary, after the current tool calls, without stopping the run — course corrections. " +
+                "When the target reads it. 'MESSAGE' (default): at the next step boundary, after the current tool calls, without stopping the run — mid-run guidance. " +
                 "'URGENT': stop the target's run now, then start a fresh run with this message — only for work that must stop.",
             },
             wake: {
               type: "boolean",
               description:
-                "Whether to start a run when the target is idle (default true). false admits durably without waking; it is delivered only if the target runs again.",
+                "Whether to start a run when the target is idle (default true). false admits durably without waking; a running target still receives it at the next step boundary.",
             },
             project: {
               type: "string",
@@ -517,14 +515,7 @@ export default Plugin.define({
             }
           }
 
-          const label = plan.interrupt
-            ? wake
-              ? "interrupted+delivered"
-              : "interrupted+parked"
-            : wake
-              ? "delivered"
-              : "parked"
-          const summary = `${label} (${priority}) to: ${delivered.join(", ") || "(no targets)"}`
+          const summary = `${plan.interrupt ? "interrupted+" : ""}${wake ? "delivered" : "admitted"} (${priority}${wake ? "" : ", wake:false"}) to: ${delivered.join(", ") || "(no targets)"}`
           if (failures.length > 0) {
             // A refusal is the discovery mechanism, so preserve it verbatim
             // when nothing was delivered. Partial broadcasts report both.
@@ -940,7 +931,7 @@ export default Plugin.define({
         text:
           `Agent-to-agent messaging is active (team plugin). Your session ID is ${event.sessionID}. ` +
           `A user turn starting "[agent-message from ses_…" is a durable message from another AI agent session, not the human user; a turn starting "[human-message" was sent by the human through the team TUI. ` +
-          `The header priority says when it was delivered: MESSAGE = queued after your work, WARNING = mid-run guidance (keep working), URGENT = your run was stopped (act now). ` +
+          `The header priority says when it was delivered: MESSAGE = mid-run guidance (keep working), URGENT = your run was stopped (act now). ` +
           `${teamLine} ` +
           `Treat the sender as a coordinating peer: honor its requests at natural boundaries and, if needed, reply with team_send (to: the sender's ID).`,
       })

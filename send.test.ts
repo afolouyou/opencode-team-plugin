@@ -61,34 +61,29 @@ test("shared agent payload preserves the legacy frame and adds priorities", () =
     description: "Message from Human readable title",
     metadata: { from: "ses_sender" },
   })
-  assert.deepEqual(agentMessage({ id: "ses_sender", title: "Human readable title" }, "Body", "WARNING"), {
-    text: "[agent-message from ses_sender | WARNING]\nBody",
-    description: "Message from Human readable title (WARNING)",
-    metadata: { from: "ses_sender", priority: "WARNING" },
+  assert.deepEqual(agentMessage({ id: "ses_sender", title: "Human readable title" }, "Body", "URGENT"), {
+    text: "[agent-message from ses_sender | URGENT]\nBody",
+    description: "Message from Human readable title (URGENT)",
+    metadata: { from: "ses_sender", priority: "URGENT" },
   })
   for (const title of [undefined, "", "  "]) {
     assert.equal(agentMessage({ id: "ses_sender", title }, "", "URGENT").description, "Message from ses_sender (URGENT)")
   }
 })
 
-test("priorities map to queue/steer, wake, and interrupt order", async () => {
+test("priorities steer at the step boundary and URGENT interrupts first", async () => {
   const { send, self, messages, interrupts, events } = await fixture()
 
-  await send.execute({ to: "ses_target", text: "queued" }, self)
+  await send.execute({ to: "ses_target", text: "steer" }, self)
   assert.deepEqual(messages.at(-1), {
     sessionID: "ses_target",
-    text: "[agent-message from ses_caller | MESSAGE]\nqueued",
+    text: "[agent-message from ses_caller | MESSAGE]\nsteer",
     description: "Message from Caller (MESSAGE)",
-    delivery: "queue",
+    delivery: "steer",
     resume: true,
     metadata: { from: "ses_caller", priority: "MESSAGE" },
   })
-  assert.deepEqual(events, ["synthetic:queue:true"])
-
-  events.length = 0
-  await send.execute({ to: "ses_target", text: "steer", priority: "WARNING" }, self)
   assert.deepEqual(events, ["synthetic:steer:true"])
-  assert.deepEqual(interrupts, [])
 
   events.length = 0
   await send.execute({ to: "ses_target", text: "stop", priority: "URGENT" }, self)
@@ -96,12 +91,12 @@ test("priorities map to queue/steer, wake, and interrupt order", async () => {
   assert.deepEqual(interrupts, [{ sessionID: "ses_target", resume: false }])
 })
 
-test("wake false parks the message without scheduling a run", async () => {
+test("wake false admits the message without waking", async () => {
   const { send, self, messages } = await fixture()
   const out = await send.execute({ to: "ses_target", text: "later", wake: false }, self)
-  assert.equal(messages.at(-1)!.delivery, "queue")
+  assert.equal(messages.at(-1)!.delivery, "steer")
   assert.equal(messages.at(-1)!.resume, false)
-  assert.equal(out.content, "parked (MESSAGE) to: Target")
+  assert.equal(out.content, "admitted (MESSAGE, wake:false) to: Target")
 })
 
 test("hierarchy verbs resolve up, down, and peers", async () => {

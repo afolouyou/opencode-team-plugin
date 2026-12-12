@@ -10,7 +10,7 @@ plus TUI commands: `/session-id` to copy the focused session's ID,
 
 Sessions (parents, children, siblings) can coordinate directly instead of
 routing everything through the human's composer. Message priorities control
-when a busy session reads a message (`MESSAGE`, `WARNING`, `URGENT`), and a
+when a busy session reads a message (`MESSAGE`, `URGENT`), and a
 numeric team level (`0` = top, higher = more subordinate) gives every agent a
 native "who reports to whom" for addressing and administration.
 
@@ -19,7 +19,7 @@ native "who reports to whom" for addressing and administration.
 Install from GitHub (this package is **not** published to npm):
 
 ```sh
-opencode plugin add github:afolouyou/opencode-team-plugin#v0.2.2
+opencode plugin add github:afolouyou/opencode-team-plugin#v0.3.0
 ```
 
 Or reference it directly in `opencode.json` — as a Git package spec or a local
@@ -28,7 +28,7 @@ path. Pin a tag for reproducible installs; use `#main` to track the branch:
 ```jsonc
 {
   "plugins": [
-    "github:afolouyou/opencode-team-plugin#v0.2.2",
+    "github:afolouyou/opencode-team-plugin#v0.3.0",
     // or: "../libs/opencode-team-plugin"
   ]
 }
@@ -74,13 +74,12 @@ and `down` is all its children.
 
 | Priority | Delivered | Use for |
 |---|---|---|
-| `MESSAGE` (default) | after the target's current run ends (idle boundary) | normal requests, results, follow-ups |
-| `WARNING` | at the target's next safe step boundary, after its current tool calls, without stopping the run | mid-run course corrections that should not discard in-flight work |
+| `MESSAGE` (default) | at the target's next safe step boundary, after its current tool calls, without stopping the run | normal requests, results, mid-run guidance |
 | `URGENT` | the active run is interrupted first; the message starts a fresh run | work that must stop now ("stop what you're doing") |
 
 `wake` (default `true`) controls only scheduling: `wake: false` admits the
-message durably without waking an idle session, and it is delivered only if the
-target runs again. `MESSAGE` + `wake: false` is the old "park" behavior.
+message durably without waking an idle session. A running target still reads it
+at the next step boundary; an idle target reads it only if it runs again.
 
 `URGENT` stops the run but does not roll back tool effects or guarantee it
 overtakes `steer` inputs already in the inbox (steers deliver in enqueue
@@ -228,7 +227,7 @@ format requires a user-role final message and carries no marker — so the
 provenance and priority ride **in the text**:
 
 ```text
-[agent-message from ses_… | WARNING]
+[agent-message from ses_… | MESSAGE]
 <message>
 ```
 
@@ -236,11 +235,11 @@ A context hook teaches every agent what the frame means: a user turn starting
 `[agent-message from ses_…` is a durable message from another AI agent
 session, **not** the human user; a turn starting `[human-message` was sent by
 the human through the team TUI. The header priority says when it arrived:
-`MESSAGE` was queued after the target's work, `WARNING` is mid-run guidance
-(the run continued), and `URGENT` means the target's run was stopped and the
-message started a fresh one. Treat the sender as a coordinating peer: honor
-its requests at natural boundaries and reply with `team_send` addressed to the
-sender's session ID (also carried in metadata as `from`).
+`MESSAGE` is mid-run guidance (the run continued), and `URGENT` means the
+target's run was stopped and the message started a fresh one. Treat the sender
+as a coordinating peer: honor its requests at natural boundaries and reply
+with `team_send` addressed to the sender's session ID (also carried in
+metadata as `from`).
 
 The hook also injects the session's team level and the `up`/`down`/`peers`
 verbs. Initial tasks admitted by `team_spawn` keep the legacy frame
@@ -295,7 +294,7 @@ through the session actions:
   The result reports the updated and failed counts, with details for failures.
 - **send as the human** — the message uses the frame
   `[human-message | PRIORITY]` (not an agent frame) and offers the same
-  `MESSAGE`/`WARNING`/`URGENT` choices. `URGENT` asks for confirmation first
+  `MESSAGE`/`URGENT` choices. `URGENT` asks for confirmation first
   and stops the target's active run.
 
 While the focused session is open, an incoming `URGENT` team message shows a
@@ -389,7 +388,7 @@ Run `npm run typecheck` with Bun installed.
 ## Requirements
 
 - OpenCode 2.2.0 (tested SDK and host version). Message priorities rely on the
-  V2 `queue`/`steer` inbox delivery contract.
+  V2 `steer` inbox delivery contract and the interruption API.
 - The tools are registered `codemode: true` (catalog-only in Code Mode
   sessions), so they cost ~zero context there.
 

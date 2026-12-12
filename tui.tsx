@@ -266,8 +266,7 @@ async function sendMessage(context: Context, session: SessionInfo): Promise<bool
     title: "Message priority",
     current: "MESSAGE",
     options: [
-      { title: "MESSAGE", value: "MESSAGE", description: "Delivered after the target's current run ends." },
-      { title: "WARNING", value: "WARNING", description: "Delivered at the next step boundary; the run continues." },
+      { title: "MESSAGE", value: "MESSAGE", description: "Delivered at the next step boundary; the run continues." },
       { title: "URGENT", value: "URGENT", description: "Stops the target's run first, then starts a fresh one." },
     ],
   })

@@ -346,7 +346,7 @@ describe("send", () => {
       sessionID: TARGET_ID,
       text: `[agent-message from ${SELF_ID} | MESSAGE]\nping`,
       description: "Message from self (MESSAGE)",
-      delivery: "queue",
+      delivery: "steer",
       resume: true,
       metadata: { from: SELF_ID, priority: "MESSAGE" },
     })
@@ -393,7 +393,7 @@ describe("tool surface stability", () => {
     }
     expect(send.input.required).toEqual(["to", "text"])
     expect(query.input.required).toEqual(["action"])
-    expect(send.input.properties.priority.enum).toEqual(["MESSAGE", "WARNING", "URGENT"])
+    expect(send.input.properties.priority.enum).toEqual(["MESSAGE", "URGENT"])
     expect(send.input.properties.wake.type).toBe("boolean")
     expect(send.options).toEqual({ namespace: "team", permission: "team_send", codemode: true })
     expect(query.options).toEqual({ namespace: "team", permission: "team_query", codemode: true })

@@ -1,19 +1,19 @@
 import type { SessionInfo } from "@opencode/client"
 
-/** Message priorities, from "read when you finish" to "stop and read now". */
-export const PRIORITIES = ["MESSAGE", "WARNING", "URGENT"] as const
+/** Message priorities: steer during the run, or stop the run first. */
+export const PRIORITIES = ["MESSAGE", "URGENT"] as const
 export type Priority = (typeof PRIORITIES)[number]
 export const DEFAULT_PRIORITY: Priority = "MESSAGE"
 
 /**
- * How a priority reaches the target. `queue` waits for the idle boundary;
- * `steer` is promoted at the next safe step boundary. `URGENT` additionally
- * interrupts the active run first, then starts a fresh one. `wake` is
- * scheduling, not durability: false admits without starting a run.
+ * Both priorities steer at the next safe step boundary; URGENT additionally
+ * interrupts the active run first. `queue` is deliberately unused now: queued
+ * messages pile up behind the target's current work. `wake` is scheduling,
+ * not durability: false admits without starting a run.
  */
 export function deliveryFor(priority: Priority, wake: boolean) {
   return {
-    delivery: priority === "MESSAGE" ? ("queue" as const) : ("steer" as const),
+    delivery: "steer" as const,
     resume: wake,
     interrupt: priority === "URGENT",
   }
