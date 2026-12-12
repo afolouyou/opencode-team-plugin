@@ -1,21 +1,25 @@
 # Team
 
 Agent-to-agent messaging for [OpenCode](https://opencode.ai) V2. One plugin
-package gives every session three tools — `team_spawn` to create sessions,
-`team_send` to deliver messages, and `team_query` to inspect and monitor them — plus two
-TUI commands: `/session-id` to copy the focused session's ID, and
+package gives every session four tools — `team_spawn` to create sessions,
+`team_send` to deliver prioritized messages, `team_query` to inspect and
+monitor them, and `team_configure` to switch models and assign team levels —
+plus two TUI commands: `/session-id` to copy the focused session's ID, and
 `/list-agents` to show its agent family (parent, siblings, children) with
-status.
+status and level.
 
 Sessions (parents, children, siblings) can coordinate directly instead of
-routing everything through the human's composer.
+routing everything through the human's composer. Message priorities control
+when a busy session reads a message (`MESSAGE`, `WARNING`, `URGENT`), and a
+numeric team level (`0` = top, higher = more subordinate) gives every agent a
+native "who reports to whom" for addressing and administration.
 
 ## Install
 
 Install from GitHub (this package is **not** published to npm):
 
 ```sh
-opencode plugin add github:jabr/opencode-team-plugin
+opencode plugin add github:afolouyou/opencode-team-plugin
 ```
 
 Or reference it directly in `opencode.json` — as a Git package spec or a local
@@ -24,7 +28,7 @@ path:
 ```jsonc
 {
   "plugins": [
-    "github:jabr/opencode-team-plugin",
+    "github:afolouyou/opencode-team-plugin",
     // or: "../libs/opencode-team-plugin"
   ]
 }
@@ -44,29 +48,36 @@ delivered to the target model as durable input.
 | `ses_…` | a specific session ID |
 | `parent` | this session's parent |
 | `siblings` | all other children of this session's parent |
-| `children` | all children of this session (the parent broadcast) |
+| `children` | all children of this session |
+| `up` | nearest ancestor with a lower team level (the immediate superior) |
+| `down` | direct children with a higher team level (direct reports) |
+| `peers` | siblings at the same team level; a root's peers are other roots at its level |
 
-**Delivery modes** (`mode`) — an escalation ladder, from "act on this" to
-"just remember this":
+`up`, `down`, and `peers` resolve against the session tree in the same project.
+A session without a team level keeps the legacy fallback: `up` is its parent
+and `down` is all its children.
 
-- **`queue`** (default) — queued for after the target finishes its current turn,
-  waking idle sessions. Use for anything the target should act on next.
-- **`steer`** — injected at the target's next model call without stopping
-  execution. Use for mid-run course corrections that shouldn't discard
-  in-flight work.
-- **`interrupt`** — aborts the target's current execution entirely, then
-  delivers; the message starts a fresh run. Use when its current work is wrong
-  or obsolete ("stop what you're doing").
-- **`park`** — admitted durably but does **not** wake the target; it is
-  delivered only if the target runs again later. Use for FYI context,
-  findings, or notes the target should see IF it resumes — never for action
-  items.
+**Priorities** (`priority`) — when the target reads it:
+
+| Priority | Delivered | Use for |
+|---|---|---|
+| `MESSAGE` (default) | after the target's current run ends (idle boundary) | normal requests, results, follow-ups |
+| `WARNING` | at the target's next safe step boundary, after its current tool calls, without stopping the run | mid-run course corrections that should not discard in-flight work |
+| `URGENT` | the active run is interrupted first; the message starts a fresh run | work that must stop now ("stop what you're doing") |
+
+`wake` (default `true`) controls only scheduling: `wake: false` admits the
+message durably without waking an idle session, and it is delivered only if the
+target runs again. `MESSAGE` + `wake: false` is the old "park" behavior.
+
+`URGENT` stops the run but does not roll back tool effects or guarantee it
+overtakes `steer` inputs already in the inbox (steers deliver in enqueue
+order). Interrupting an idle or non-local session is a no-op.
 
 **Cross-project** (`project`) — passing the target's project (its id, name,
 or directory) opts a `ses_…` target in another project in, and is verified
 against the target; a mismatch refuses with a did-you-mean naming the real
-project. Role addressing (`parent`/`siblings`/`children`) is inherently
-same-project.
+project. Role and hierarchy addressing (`parent`/`siblings`/`children`/`up`/
+`down`/`peers`) is inherently same-project.
 
 Sending to your own session is refused.
 
@@ -81,6 +92,7 @@ This complements, rather than replaces, built-in `subagent`.
 await tools.team.spawn({ title: "Review deployment", text: "Review the deployment plan." })
 await tools.team.spawn({ title: "Scratch session" }) // idle, no model turn
 await tools.team.spawn({ title: "Isolated task", kind: "child", worktree: { name: "isolated" } })
+await tools.team.spawn({ title: "Supervisor", kind: "child", level: 1 })
 ```
 
 - `title` is required and must not be blank.
@@ -88,6 +100,9 @@ await tools.team.spawn({ title: "Isolated task", kind: "child", worktree: { name
   preserves normal configured defaults, not the caller's selections.
 - `text` admits an initial task asynchronously through the same synthetic
   agent-message protocol as `team_send`. No transcript is copied or forked.
+- `level` is the numeric team level: `0` is the top, higher numbers are more
+  subordinate. Roots default to the caller's level, children to caller + 1;
+  an explicit value always wins. Stored as `metadata["team.level"]`.
 - Without `worktree`, use the caller's actual directory. With `worktree: { name? }`,
   create through OpenCode's configured strategy, from the caller's checkout
   (resolved from project worktree inventory, including callers in subdirectories).
@@ -97,10 +112,10 @@ await tools.team.spawn({ title: "Isolated task", kind: "child", worktree: { name
 - No automatic completion messages, cancellation propagation, or result collection.
   Coordinate using `team_send` and `team_query` list/read/status/wait.
 
-Success returns JSON with `ok`, `sessionID`, actual `directory`, `started`, and
-optional `worktree: { directory }` and `inboxID`. `started: true` means task
-**admission**, not completion. Partial failures return `ok: false`, `stage`,
-`error`, and any known resource IDs/paths. Transport failures may leave admission
+Success returns JSON with `ok`, `sessionID`, actual `directory`, `level`,
+`started`, and optional `worktree: { directory }` and `inboxID`. `started: true`
+means task **admission**, not completion. Partial failures return `ok: false`,
+`stage`, `error`, and any known resource IDs/paths. Transport failures may leave admission
 uncertain. When a session exists, recovery attempts a bounded location refresh:
 `directoryStatus: "refreshed"` means the directory was read again;
 `"last-known"` means that read failed and the reported directory is uncertain.
@@ -117,7 +132,7 @@ Inspect, search, and monitor sibling/child sessions. Actions:
   session's parent), `parent: "roots"`
   (unarchived top-level sessions across the project's checkouts/worktrees),
   `parent: "all"` (recent sessions), or a session ID; `search` filters by title.
-  Results include `directory`. Root selection, title search, and archive
+  Results include `directory` and `level`. Root selection, title search, and archive
   filtering happen on the server before pagination. **Messages**: with
   `sessionID`, that session's messages — compact triage previews (~200-char
   heads) with message IDs, oldest-first; `cursor` pages further back using the
@@ -136,31 +151,82 @@ Inspect, search, and monitor sibling/child sessions. Actions:
 Every action accepts `project` to reach another project's sessions — see
 [Scoping and security](#scoping-and-security).
 
+### `team_configure`
+
+Change a session's model or team level:
+
+```ts
+await tools.team.configure({
+  sessionID: "ses_…",
+  model: { providerID: "opencode", id: "…" },
+  level: 2,
+})
+```
+
+- At least one of `model` / `level` is required.
+- `model` is validated against the target's location with the same chat-model
+  and variant checks as spawn. It applies to the target's next model call/run,
+  not the current one.
+- `level` updates `metadata["team.level"]`, preserving `team.spawn` and other
+  metadata keys. A subordinate's new level must be greater than the caller's.
+- Authority is strict: only a strictly higher-authority session (lower level
+  number) may configure a subordinate. A session may change its own model, but
+  not its own level. Cross-project targets need `project` and are checked
+  numerically.
+- Returns JSON with `ok`, `changed`, previous/current `model` or `level`, and
+  `running`. Partial failures return `ok: false` with what changed.
+- Permission key: `team_configure`.
+
+## Team hierarchy
+
+Every session can carry a numeric level in `metadata["team.level"]`: **lower
+is higher authority** (`0` = top/manager, `1` = supervisor, `2` = worker;
+there is no upper bound). Levels are session data, not host permissions.
+
+- `team_spawn` sets a level by default: roots inherit the caller's level,
+  children get caller + 1. An explicit `level` wins.
+- `team_send` resolves `up`, `down`, and `peers` against the session tree. A
+  session without a level keeps the legacy parent/children fallback.
+- The context hook tells every agent its level and the three verbs, so it does
+  not need to discover IDs before reporting or delegating.
+- `team_query list` and `/list-agents` show the level (`L2`, `L?` when unset).
+
+Family broadcasts (`siblings`, `children`, `down`, `peers`) are read as one
+page of up to 100 sessions. Larger teams should be split or addressed by
+session ID.
+
 ## The `[agent-message from ses_…]` protocol
 
 Delivered messages reach the target model as plain user turns — the wire
 format requires a user-role final message and carries no marker — so the
-provenance rides **in the text**: every message is framed as
+provenance and priority ride **in the text**:
 
 ```text
-[agent-message from ses_…]
+[agent-message from ses_… | WARNING]
 <message>
 ```
 
 A context hook teaches every agent what the frame means: a user turn starting
-`[agent-message from ses_…]` is a durable message from another AI agent
-session, **not** the human user. Treat the sender as a coordinating peer:
-honor its requests at natural boundaries and reply with `team_send` addressed
-to the sender's session ID (also carried in the message metadata as `from`,
-so a reply needs no discovery).
+`[agent-message from ses_…` is a durable message from another AI agent
+session, **not** the human user. The header priority says when it arrived:
+`MESSAGE` was queued after the target's work, `WARNING` is mid-run guidance
+(the run continued), and `URGENT` means the target's run was stopped and the
+message started a fresh one. Treat the sender as a coordinating peer: honor
+its requests at natural boundaries and reply with `team_send` addressed to the
+sender's session ID (also carried in metadata as `from`).
+
+The hook also injects the session's team level and the `up`/`down`/`peers`
+verbs. Initial tasks admitted by `team_spawn` keep the legacy frame
+`[agent-message from ses_…]` with no priority; the hook treats it as a normal
+peer message.
 
 The synthetic message's `description` is a compact update label,
-`Message from <sender session title>` (falling back to the session ID).
-Web/desktop clients display this under Updates, not as an expandable
-full-message view. The full framed message remains in `text` for the
-receiving agent and is already returned by the session message API.
-Expandable viewing requires frontend support. Older messages remain unchanged.
-This applies to both `team_send` and initial tasks from `team_spawn`.
+`Message from <sender session title> (<PRIORITY>)` (falling back to the session
+ID). Metadata carries `{ from, priority }`. Web/desktop clients display this
+under Updates, not as an expandable full-message view. The full framed message
+remains in `text` for the receiving agent and is already returned by the
+session message API. Expandable viewing requires frontend support. Older
+messages remain unchanged.
 
 There is no polling loop: an agent that wants replies reads its own history
 with `team_query` `list` (full text of any message via `team_query` `read`),
@@ -184,7 +250,8 @@ dialog listing the focused session's agent family — itself, its parent, its
 siblings, and its children (oldest first within each group). A root session
 has no parent or siblings by definition, so its other top-level project
 sessions are listed instead (most recently updated first). Each row shows
-the session's status, agent, queued inbox count, and full ID:
+the session's status, agent, team level (`L2`, or `L?` when unset), queued
+inbox count, and full ID:
 
 - **status** — `running`, `idle`, or the blocked-but-running distinction:
   `blocked:permission` (stuck on a permission ask) or `blocked:form` (stuck
@@ -198,17 +265,23 @@ live-synced.
 
 ## Permissions
 
-Each tool has its own permission key — `team_spawn`, `team_send`, and `team_query` — so
-config can gate them independently:
+Each tool has its own permission key — `team_spawn`, `team_send`,
+`team_query`, and `team_configure` — so config can gate them independently:
 
 ```jsonc
 {
   "permissions": [
     { "action": "team_spawn", "resource": "*", "effect": "deny" },
     { "action": "team_send", "resource": "*", "effect": "deny" },
-  ], // e.g. read-only subagents may query but not spawn or send
+    { "action": "team_configure", "resource": "*", "effect": "deny" },
+  ], // e.g. read-only subagents may query but not spawn, send, or reconfigure
 }
 ```
+
+`team_configure` also enforces the team hierarchy in the plugin: a session may
+only change the model or level of a strictly lower-ranked session (higher level
+number), and may not change its own level. The permission key is the outer gate;
+the hierarchy check is the inner one.
 
 ## Scoping and security
 
@@ -227,7 +300,8 @@ Messaging is project-trapped **by plugin policy**, not by the server: the HTTP
 API will happily message or read any session by ID. This plugin refuses
 cross-project sends and defaults all reads to the current project.
 
-`project` (on both tools) opts into another project. It accepts a project id,
+`project` (on `team_send`, `team_query`, and `team_configure`) opts into
+another project. It accepts a project id,
 registered name, directory basename, or full path — case-insensitive — so
 `project: "acme-api"` just works, and the raw 40-hex project ID keeps
 working. Passing it is both the opt-in and an assertion: it is verified
@@ -249,15 +323,25 @@ refused.
 Project defaults come from the calling session, not the plugin instance's
 checkout. Spawning has no arbitrary parent-ID or cross-project option.
 
+Team levels are session data, not a permission system: the host still applies
+its own permission rules. The plugin adds one hierarchy rule on top —
+`team_configure` reaches only strictly lower-ranked sessions (higher level
+numbers). Cross-project configuration needs `project` and is checked
+numerically because there is no parent chain across projects. Messaging
+priorities remain unrestricted: a subordinate can still report, warn, or
+urgently stop a superior.
+
 ## Development
 
-Run `npm test` with Node 22.18+ (native TypeScript stripping).
-Run `bun test index.test.ts` for the upstream project-selection tests.
+Run `npm test` with Node 22.18+ (native TypeScript stripping); it covers send,
+spawn, configure, hierarchy, and the compatibility suite.
+Run `bun test index.test.ts` for the project-selection and wire-format tests.
 Run `npm run typecheck` with Bun installed.
 
 ## Requirements
 
-- OpenCode 2.2.0 (tested SDK and host version).
+- OpenCode 2.2.0 (tested SDK and host version). Message priorities rely on the
+  V2 `queue`/`steer` inbox delivery contract.
 - The tools are registered `codemode: true` (catalog-only in Code Mode
   sessions), so they cost ~zero context there.
 

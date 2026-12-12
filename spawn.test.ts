@@ -9,7 +9,7 @@ import { checkoutSource, spawnPermissions, spawnSession } from "./spawn.ts"
 const allow = { action: "*", resource: "*", effect: "allow" as const }
 
 function fixture(options: { waitFails?: boolean; sessionReadFailures?: number } = {}) {
-  const self = { id: "ses_caller", title: "Creator session" as string | undefined, projectID: "caller-project", location: { directory: "/checkout/subdir" }, permissions: [] }
+  const self = { id: "ses_caller", title: "Creator session" as string | undefined, projectID: "caller-project", location: { directory: "/checkout/subdir" }, permissions: [], metadata: {} }
   let created: SessionCreateInput | undefined
   let synthetic: SessionSyntheticInput | undefined
   let worktreeInput: unknown
@@ -80,9 +80,26 @@ test("root is idle by default, caller-local, with provenance but no parent or co
   assert.equal(created!.parentID, undefined)
   assert.equal(created!.agent, undefined)
   assert.equal(created!.model, undefined)
-  assert.deepEqual(created!.metadata, { "team.spawn": { creatorSessionID: f.self.id, kind: "root" } })
+  assert.deepEqual(created!.metadata, { "team.spawn": { creatorSessionID: f.self.id, kind: "root" }, "team.level": 0 })
   assert.deepEqual(created!.permissions, [{ action: "edit", resource: "*", effect: "deny" }])
   assert.equal(synthetic, undefined)
+})
+
+test("levels default from the caller and explicit levels win", async () => {
+  const f = fixture()
+  f.self.metadata = { "team.level": 2 }
+
+  const root = await spawnSession(f.client, f.self.id, "build", { title: "Lateral root" })
+  assert.equal(root.level, 2)
+  assert.equal(f.state().created!.metadata?.["team.level"], 2)
+
+  const child = await spawnSession(f.client, f.self.id, "build", { title: "Child", kind: "child" })
+  assert.equal(child.level, 3)
+  assert.equal(f.state().created!.metadata?.["team.level"], 3)
+
+  const explicit = await spawnSession(f.client, f.self.id, "build", { title: "Explicit", level: 7 })
+  assert.equal(explicit.level, 7)
+  assert.equal(f.state().created!.metadata?.["team.level"], 7)
 })
 
 test("child in new worktree moves before synthetic admission and keeps chosen agent/model", async () => {
@@ -98,6 +115,7 @@ test("child in new worktree moves before synthetic admission and keeps chosen ag
   const state = f.state()
   assert.equal(state.created!.parentID, f.self.id)
   assert.equal(state.created!.agent, "review")
+  assert.equal(state.created!.metadata?.["team.level"], 1)
   assert.deepEqual(state.created!.model, model)
   assert.deepEqual(state.worktreeInput, { projectID: "caller-project", from: "/checkout", name: "feature" })
   assert.equal(state.moved, true)

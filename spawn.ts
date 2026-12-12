@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve } from "node:path"
 import type { AgentInfo, ModelInfo, OpenCodeClient, PermissionRule, SessionInfo, WorktreeInfo } from "@opencode/client"
 import { agentMessage } from "./agent-message.ts"
+import { sessionLevel } from "./hierarchy.ts"
 
 export interface SpawnInput {
   title: string
@@ -8,6 +9,7 @@ export interface SpawnInput {
   agent?: string
   model?: { providerID: string; id: string; variant?: string }
   text?: string
+  level?: number
   worktree?: { name?: string }
 }
 
@@ -55,16 +57,17 @@ async function validateSpawnAgent(client: OpenCodeClient, location: SessionInfo[
   }
 }
 
-async function validateSpawnModel(
+export async function validateModelForLocation(
   client: OpenCodeClient,
   location: SessionInfo["location"],
   model: NonNullable<SpawnInput["model"]>,
+  prefix = "team spawn",
 ) {
   const models = await client.model
     .list({ location, types: ["chat"] })
     .then((output) => output.data)
     .catch((error: unknown) => {
-      throw new Error(`team spawn: could not list models: ${error instanceof Error ? error.message : String(error)}`)
+      throw new Error(`${prefix}: could not list models: ${error instanceof Error ? error.message : String(error)}`)
     })
 
   const match = models.find((candidate: ModelInfo) => candidate.providerID === model.providerID && candidate.id === model.id)
@@ -73,11 +76,11 @@ async function validateSpawnModel(
     if (providerModels.length > 0) {
       const known = providerModels.map((candidate) => candidate.id)
       throw new Error(
-        `team spawn: unknown model "${model.providerID}/${model.id}" — provider "${model.providerID}" models: ${known.join(", ")}`,
+        `${prefix}: unknown model "${model.providerID}/${model.id}" — provider "${model.providerID}" models: ${known.join(", ")}`,
       )
     }
     const providers = [...new Set(models.map((candidate: ModelInfo) => candidate.providerID))]
-    throw new Error(`team spawn: unknown model "${model.providerID}/${model.id}" — known providers: ${providers.join(", ")}`)
+    throw new Error(`${prefix}: unknown model "${model.providerID}/${model.id}" — known providers: ${providers.join(", ")}`)
   }
 
   if (model.variant !== undefined) {
@@ -85,7 +88,7 @@ async function validateSpawnModel(
     if (!variants.includes(model.variant)) {
       const known = variants.length > 0 ? variants.join(", ") : "this model has no variants"
       throw new Error(
-        `team spawn: invalid variant "${model.variant}" for ${model.providerID}/${model.id} — valid variants: ${known}`,
+        `${prefix}: invalid variant "${model.variant}" for ${model.providerID}/${model.id} — valid variants: ${known}`,
       )
     }
   }
@@ -93,12 +96,19 @@ async function validateSpawnModel(
 
 async function validateSpawnInputs(client: OpenCodeClient, location: SessionInfo["location"], input: SpawnInput) {
   if (input.agent !== undefined) await validateSpawnAgent(client, location, input.agent)
-  if (input.model !== undefined) await validateSpawnModel(client, location, input.model)
+  if (input.model !== undefined) await validateModelForLocation(client, location, input.model)
 }
 
 export async function spawnSession(client: OpenCodeClient, sessionID: string, agent: string, input: SpawnInput) {
   if (!input.title.trim()) throw new Error("team spawn: title must not be blank")
+  if (input.level !== undefined && (!Number.isInteger(input.level) || input.level < 0)) {
+    throw new Error("team spawn: level must be a non-negative integer")
+  }
   const self = await client.session.get({ sessionID })
+  const callerLevel = sessionLevel(self) ?? 0
+  // Roots stay laterally at the caller's level; children go one step below.
+  // An explicit level always wins, so operators can build any shape.
+  const level = input.level ?? (input.kind === "child" ? callerLevel + 1 : callerLevel)
   const callerAgent = await client.agent.get({ agentID: agent, location: self.location })
   const callerRules = [...callerAgent.data.permissions, ...(self.permissions ?? [])]
   await validateSpawnInputs(client, self.location, input)
@@ -123,7 +133,7 @@ export async function spawnSession(client: OpenCodeClient, sessionID: string, ag
       agent: input.agent,
       model: input.model,
       location: { directory },
-      metadata: { "team.spawn": { creatorSessionID: self.id, kind: input.kind ?? "root" } },
+      metadata: { "team.spawn": { creatorSessionID: self.id, kind: input.kind ?? "root" }, "team.level": level },
       permissions: spawnPermissions(callerRules),
     })
     directory = session.location.directory
@@ -150,7 +160,7 @@ export async function spawnSession(client: OpenCodeClient, sessionID: string, ag
       delivery: "steer",
       resume: true,
     })
-    return { ok: true, sessionID: session.id, directory, worktree, started: admitted !== undefined, inboxID: admitted?.id }
+    return { ok: true, sessionID: session.id, directory, level, worktree, started: admitted !== undefined, inboxID: admitted?.id }
   } catch (error) {
     let directoryStatus: "refreshed" | "last-known" | undefined
     if (session) {
@@ -171,6 +181,7 @@ export async function spawnSession(client: OpenCodeClient, sessionID: string, ag
       sessionID: session?.id,
       directory,
       directoryStatus,
+      level,
       worktree,
       started: false,
       error: error instanceof Error ? error.message : String(error),

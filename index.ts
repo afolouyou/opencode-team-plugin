@@ -1,13 +1,16 @@
 // team — agent-to-agent messaging for OpenCode v2.
 //
-// Three tools, all registered `codemode: true` (catalog-only in Code Mode, so
+// Four tools, all registered `codemode: true` (catalog-only in Code Mode, so
 // they cost ~zero context there):
 //
-//   team_send   deliver a message to another session — a ses_… ID, 'parent',
-//               'siblings', or 'children' — queued by default, with steer /
-//               interrupt / park delivery modes.
-//   team_query  list | read | status | wait over other sessions.
-//   team_spawn  create a persistent root or child, optionally in a new worktree.
+//   team_send       deliver a message to another session — a ses_… ID,
+//                   'parent', 'siblings', 'children', or a hierarchy verb
+//                   ('up'/'down'/'peers') — with MESSAGE/WARNING/URGENT
+//                   priority and an optional wake flag.
+//   team_query      list | read | status | wait over other sessions.
+//   team_spawn      create a persistent root or child, optionally in a new
+//                   worktree, with a default team level.
+//   team_configure  switch a subordinate's model or team level.
 //
 // Scoping policy is enforced HERE, not by the server: the HTTP API will
 // happily message or read any session by ID. This plugin refuses
@@ -29,8 +32,16 @@ import {
   type SessionInfo,
 } from "@opencode/client"
 import { Service } from "@opencode/client/service"
-import { agentMessage } from "./agent-message.ts"
-import { spawnSession, type SpawnInput } from "./spawn.ts"
+import { agentMessage, DEFAULT_PRIORITY, deliveryFor, PRIORITIES, type Priority } from "./agent-message.ts"
+import {
+  directReports,
+  levelAssignmentError,
+  mayConfigure,
+  nearestSuperior,
+  peers,
+  sessionLevel,
+} from "./hierarchy.ts"
+import { spawnSession, validateModelForLocation, type SpawnInput } from "./spawn.ts"
 
 // Message listing is triage, not consumption: ~PREVIEW-char heads plus
 // message IDs, with `read` (sessionID + messageID) fetching any message
@@ -298,6 +309,20 @@ export default Plugin.define({
       return match.id
     }
 
+    // Context hooks run before every model call, so the caller's level is
+    // cached briefly instead of re-reading the session each time. Local
+    // edits invalidate their entries; external edits age out after the TTL.
+    const LEVEL_TTL_MS = 5_000
+    const levelCache = new Map<string, { level: number | undefined; at: number }>()
+    const readLevel = async (sessionID: string): Promise<number | undefined> => {
+      const cached = levelCache.get(sessionID)
+      if (cached && Date.now() - cached.at < LEVEL_TTL_MS) return cached.level
+      const session = await ctx.session.get({ sessionID })
+      const level = sessionLevel(session)
+      levelCache.set(sessionID, { level, at: Date.now() })
+      return level
+    }
+
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "team",
@@ -338,6 +363,13 @@ export default Plugin.define({
                 "Invalid provider, model, or variant values refuse with nearby options.",
             },
             text: { type: "string", description: "Initial task, delivered asynchronously as an agent message." },
+            level: {
+              type: "integer",
+              minimum: 0,
+              description:
+                "Team level: 0 is the top, higher numbers are more subordinate. " +
+                "Defaults to the caller's level for roots and caller+1 for children.",
+            },
             worktree: {
               type: "object",
               properties: { name: { type: "string" } },
@@ -349,42 +381,45 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "team", permission: "team_spawn", codemode: true },
-        execute: async (raw, context) => ({
-          content: JSON.stringify(await spawnSession(await api(), context.sessionID, context.agent, raw as SpawnInput)),
-        }),
+        execute: async (raw, context) => {
+          const result = await spawnSession(await api(), context.sessionID, context.agent, raw as SpawnInput)
+          if (result.sessionID) levelCache.delete(result.sessionID)
+          return { content: JSON.stringify(result) }
+        },
       })
 
       // ------------------------------------------------------------- send
       editor.add({
         name: "send",
         description:
-          "Send a message to another agent session. " +
-          "The message is delivered to the target model as durable input. " +
-          "`mode` selects how: 'queue' (default) delivers after the target finishes its current turn (waking idle sessions); " +
-          "'steer' injects at the target's next model call without stopping execution; " +
-          "'interrupt' aborts the target's current execution entirely, then delivers and starts a fresh run; " +
-          "'park' admits durably without waking the target (delivered on its next run; for context-only messages, not action items).",
+          "Send a message to another agent session. The message is delivered as durable input. " +
+          "`priority` selects when: 'MESSAGE' (default) after the target's current run ends (waking idle sessions); " +
+          "'WARNING' at the target's next safe step boundary, after its current tool calls, without stopping its run; " +
+          "'URGENT' interrupts the target's active run first, then delivers and starts a fresh run. " +
+          "`wake: false` admits without starting a run (delivered on the target's next run). " +
+          "Hierarchy targets: 'up' (nearest lower-level ancestor), 'down' (direct reports with a higher level), 'peers' (same-level siblings).",
         input: {
           type: "object",
           properties: {
             to: {
               type: "string",
               description:
-                "Target: a session ID (ses_…), 'parent' (this session's parent), 'siblings' (all other children of this session's parent), or 'children' (all children of this session).",
+                "Target: a session ID (ses_…), 'parent', 'siblings' (other children of this session's parent), 'children', " +
+                "'up' (nearest lower-level ancestor), 'down' (direct reports with a higher level), or 'peers' (same-level siblings; a root's peers are other roots at its level).",
             },
             text: { type: "string", description: "Message for the receiving model." },
-            mode: {
+            priority: {
               type: "string",
-              enum: ["queue", "steer", "interrupt", "park"],
+              enum: [...PRIORITIES],
               description:
-                "Delivery mode. 'queue' (default): after the target's current turn ends, waking idle sessions — " +
-                "use for anything the target should act on next. " +
-                "'steer': at the target's next model call, without stopping execution — " +
-                "use for mid-run course corrections that shouldn't discard in-flight work. " +
-                "'interrupt': abort the target's run first; the message starts a fresh run — " +
-                "use when its current work is wrong or obsolete ('stop what you're doing'). " +
-                "'park': admit durably but do not wake the target; delivered only if it runs again later — " +
-                "use for FYI context, findings, or notes it should see IF it resumes, never for action items.",
+                "When the target reads it. 'MESSAGE' (default): after the current run ends — normal requests and results. " +
+                "'WARNING': at the next step boundary, after the current tool calls, without stopping the run — course corrections. " +
+                "'URGENT': stop the target's run now, then start a fresh run with this message — only for work that must stop.",
+            },
+            wake: {
+              type: "boolean",
+              description:
+                "Whether to start a run when the target is idle (default true). false admits durably without waking; it is delivered only if the target runs again.",
             },
             project: {
               type: "string",
@@ -396,21 +431,24 @@ export default Plugin.define({
         },
         options: { namespace: "team", permission: "team_send", codemode: true },
         execute: async (raw, context) => {
-          const { to, text, mode, project } = raw as {
+          const { to, text, priority = DEFAULT_PRIORITY, wake = true, project } = raw as {
             to: string
             text: string
-            mode?: "queue" | "steer" | "interrupt" | "park"
+            priority?: Priority
+            wake?: boolean
             project?: string
+          }
+          if (!PRIORITIES.includes(priority)) {
+            throw new Error(`team send: unknown priority "${priority}" — use ${PRIORITIES.join(", ")}`)
           }
           if (to === context.sessionID) {
             throw new Error("team send: refuses your own session; just reply in turn")
           }
 
           const caller = await ctx.session.get({ sessionID: context.sessionID })
-          // Role addressing: a child always knows its parent; siblings share
-          // that parent. Raw ses_… IDs pass through unchanged. 'children' is
-          // the parent broadcast. Resolved targets still pass the project
-          // check in the delivery loop below.
+          // Role addressing: family verbs resolve inside this project; raw
+          // ses_… IDs pass through unchanged. Every resolved target still
+          // passes the project check in the delivery loop below.
           let targets: string[]
           if (to === "parent") {
             if (!caller.parentID) throw new Error("team send: this session has no parent")
@@ -431,43 +469,68 @@ export default Plugin.define({
               limit: 100,
             })
             targets = data.map((session) => session.id)
+          } else if (to === "up") {
+            const superior = await nearestSuperior(ctx.session, caller)
+            if (!superior) throw new Error("team send: this session has no superior at a lower level")
+            targets = [superior.id]
+          } else if (to === "down") {
+            targets = (await directReports(ctx.session, caller)).map((session) => session.id)
+          } else if (to === "peers") {
+            targets = (await peers(ctx.session, caller)).map((session) => session.id)
           } else {
             targets = [to]
           }
 
+          const plan = deliveryFor(priority, wake)
           const delivered: string[] = []
+          const failures: Array<{ targetID: string; error: unknown }> = []
           for (const targetID of targets) {
-            const target = await ctx.session.get({ sessionID: targetID })
-            // Messaging is project-trapped by policy; the API itself is
-            // not. `project` is both the cross-project opt-in and an
-            // assertion about the target — role targets resolve inside
-            // this project, so only a since-moved parent or a wrong value
-            // can trip this.
-            await checkProjectScope(caller, "team send", "to message across projects", target, project)
+            try {
+              const target = await ctx.session.get({ sessionID: targetID })
+              // Messaging is project-trapped by policy; the API itself is
+              // not. `project` is both the cross-project opt-in and an
+              // assertion about the target — family targets resolve inside
+              // this project, so only a since-moved parent or a wrong value
+              // can trip this.
+              await checkProjectScope(caller, "team send", "to message across projects", target, project)
 
-            if (mode === "interrupt") {
-              // Aborts the running execution (resume: false = do not restart it).
-              // The queued message below then schedules a fresh run.
-              await ctx.session.interrupt({ sessionID: targetID, resume: false })
+              if (plan.interrupt) {
+                // Abort the active execution (resume: false = do not restart
+                // it). The synthetic admission below then schedules a fresh run.
+                await ctx.session.interrupt({ sessionID: targetID, resume: false })
+              }
+
+              await ctx.session.synthetic({
+                sessionID: targetID,
+                ...agentMessage(caller, text, priority),
+                delivery: plan.delivery,
+                resume: plan.resume,
+              })
+              delivered.push(target.title || targetID)
+            } catch (error) {
+              failures.push({ targetID, error })
             }
-
-            await ctx.session.synthetic({
-              sessionID: targetID,
-              ...agentMessage(caller, text),
-              delivery: mode === "steer" ? "steer" : "queue",
-              // Park admits durably without scheduling a run.
-              resume: mode === "park" ? false : undefined,
-            })
-            delivered.push(target.title || targetID)
           }
 
-          const label = {
-            queue: "queued",
-            steer: "steer",
-            interrupt: "interrupted+queued",
-            park: "parked",
-          }[mode ?? "queue"]
-          return { content: `delivered (${label}) to: ${delivered.join(", ") || "(no targets)"}` }
+          const label = plan.interrupt
+            ? wake
+              ? "interrupted+delivered"
+              : "interrupted+parked"
+            : wake
+              ? "delivered"
+              : "parked"
+          const summary = `${label} (${priority}) to: ${delivered.join(", ") || "(no targets)"}`
+          if (failures.length > 0) {
+            // A refusal is the discovery mechanism, so preserve it verbatim
+            // when nothing was delivered. Partial broadcasts report both.
+            if (delivered.length === 0) throw failures[0].error
+            const details = failures.map(
+              (failure) =>
+                `${failure.targetID}: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}`,
+            )
+            throw new Error(`${summary}; failed: ${details.join("; ")}`)
+          }
+          return { content: summary }
         },
       })
 
@@ -601,6 +664,7 @@ export default Plugin.define({
               directory: session.location.directory,
               parent: session.parentID ?? null,
               agent: session.agent,
+              level: sessionLevel(session) ?? null,
               running: session.id in running,
               blocked: blocked.get(session.id) ?? null,
               updated: session.time.updated,
@@ -645,11 +709,15 @@ export default Plugin.define({
             const timeout = new Promise<"timeout">((resolve) => {
               timer = setTimeout(() => resolve("timeout"), timeoutMs)
             })
-            const status = await Promise.race([
-              ctx.session.wait({ sessionID: input.sessionID }).then(() => "idle" as const),
-              timeout,
-            ])
-            if (timer) clearTimeout(timer)
+            let status: "idle" | "timeout"
+            try {
+              status = await Promise.race([
+                ctx.session.wait({ sessionID: input.sessionID }).then(() => "idle" as const),
+                timeout,
+              ])
+            } finally {
+              if (timer) clearTimeout(timer)
+            }
             if (status === "timeout") {
               // A timeout is ambiguous between "still working" and "stuck":
               // attach run/blocked state so the caller can tell them apart.
@@ -675,6 +743,7 @@ export default Plugin.define({
                 id: target.id,
                 title: target.title,
                 agent: target.agent,
+                level: sessionLevel(target) ?? null,
                 running: input.sessionID in running,
                 blocked: blocked.get(target.id) ?? null,
               }),
@@ -691,9 +760,118 @@ export default Plugin.define({
               id: session.id,
               title: session.title,
               agent: session.agent,
+              level: sessionLevel(session) ?? null,
               blocked: blocked.get(session.id) ?? null,
             }))
           return { content: JSON.stringify(rows) }
+        },
+      })
+
+      // --------------------------------------------------------- configure
+      editor.add({
+        name: "configure",
+        description:
+          "Change a session's model or team level. " +
+          "Model changes apply to the target's next model call/run. " +
+          "Only a strictly higher-authority session (lower level number) may configure a subordinate; " +
+          "you may change your own model, but not your own level. " +
+          "Levels are numeric: 0 is the top, higher numbers are more subordinate.",
+        input: {
+          type: "object",
+          properties: {
+            sessionID: { type: "string", description: "Target session ID." },
+            model: {
+              type: "object",
+              properties: {
+                providerID: { type: "string", description: "Exact provider ID." },
+                id: { type: "string", description: "Exact model ID within that provider." },
+                variant: { type: "string", description: "Exact model variant; omit for the model default." },
+              },
+              required: ["providerID", "id"],
+              additionalProperties: false,
+              description: "New model, validated against the target's location.",
+            },
+            level: {
+              type: "integer",
+              minimum: 0,
+              description: "New team level. When configuring a subordinate it must be greater than your own level.",
+            },
+            project: {
+              type: "string",
+              description: "The target's project, if it is in another project.",
+            },
+          },
+          required: ["sessionID"],
+          additionalProperties: false,
+        },
+        options: { namespace: "team", permission: "team_configure", codemode: true },
+        execute: async (raw, context) => {
+          const input = raw as {
+            sessionID: string
+            model?: { providerID: string; id: string; variant?: string }
+            level?: number
+            project?: string
+          }
+          if (input.model === undefined && input.level === undefined) {
+            throw new Error("team configure: provide model and/or level")
+          }
+          if (input.level !== undefined && (!Number.isInteger(input.level) || input.level < 0)) {
+            throw new Error("team configure: level must be a non-negative integer")
+          }
+
+          const caller = await ctx.session.get({ sessionID: context.sessionID })
+          let target: SessionInfo
+          try {
+            target = await ctx.session.get({ sessionID: input.sessionID })
+          } catch {
+            throw new Error(`team configure: no such session "${input.sessionID}"`)
+          }
+          await checkProjectScope(caller, "team configure", "to configure across projects", target, input.project)
+
+          const self = target.id === caller.id
+          if (!self) {
+            const verdict = await mayConfigure(ctx.session, caller, target)
+            if (!verdict.allowed) throw new Error(`team configure: ${verdict.reason}`)
+          }
+          if (input.level !== undefined) {
+            if (self) throw new Error("team configure: cannot change your own team level")
+            const levelError = levelAssignmentError(caller, input.level)
+            if (levelError) throw new Error(`team configure: ${levelError}`)
+          }
+
+          const client = await api()
+          const changed: string[] = []
+          const result: Record<string, unknown> = { ok: true, sessionID: target.id }
+          try {
+            if (input.model !== undefined) {
+              await validateModelForLocation(client, target.location, input.model, "team configure")
+              await ctx.session.switchModel({ sessionID: target.id, model: input.model })
+              result.model = { previous: target.model ?? null, current: input.model }
+              changed.push("model")
+            }
+            if (input.level !== undefined) {
+              // Metadata is replaced by the update, so merge the existing
+              // keys (notably team.spawn) before adding the new level.
+              await ctx.session.update({
+                sessionID: target.id,
+                metadata: { ...(target.metadata ?? {}), "team.level": input.level },
+              })
+              result.level = { previous: sessionLevel(target) ?? null, current: input.level }
+              changed.push("level")
+              levelCache.delete(target.id)
+            }
+            const running = await client.session.active().catch(() => ({}))
+            result.running = target.id in running
+            result.changed = changed
+            return { content: JSON.stringify(result) }
+          } catch (error) {
+            result.ok = false
+            result.changed = changed
+            result.error = error instanceof Error ? error.message : String(error)
+            const running = await client.session.active().catch(() => ({}))
+            result.running = target.id in running
+            return { content: JSON.stringify(result) }
+          }
         },
       })
     })
@@ -703,12 +881,24 @@ export default Plugin.define({
     // format requires a user-role final message and carries no marker), so
     // this line plus the in-text "[agent-message from …]" frame added at send
     // time are what tells agents the message is not from the human.
-    await ctx.session.hook("context", (event) => {
+    await ctx.session.hook("context", async (event) => {
+      let level: number | undefined
+      try {
+        level = await readLevel(event.sessionID)
+      } catch {
+        // A transient session-read failure must not break the model call.
+      }
+      const teamLine =
+        level === undefined
+          ? "No team level is assigned; level addressing falls back to parent/children."
+          : `Your team level is ${level} (higher = more subordinate): team_send to "up" reaches your immediate superior, "down" your direct reports, "peers" your same-level peers.`
       event.system.push({
         type: "text",
         text:
           `Agent-to-agent messaging is active (team plugin). Your session ID is ${event.sessionID}. ` +
-          `A user turn starting "[agent-message from ses_…]" is a durable message from another AI agent session, not the human user. ` +
+          `A user turn starting "[agent-message from ses_…" is a durable message from another AI agent session, not the human user. ` +
+          `The header priority says when it was delivered: MESSAGE = queued after your work, WARNING = mid-run guidance (keep working), URGENT = your run was stopped (act now). ` +
+          `${teamLine} ` +
           `Treat the sender as a coordinating peer: honor its requests at natural boundaries and, if needed, reply with team_send (to: the sender's ID).`,
       })
     })

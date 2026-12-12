@@ -344,13 +344,13 @@ describe("send", () => {
     expect(synthetic).toHaveBeenCalledTimes(1)
     expect(synthetic).toHaveBeenCalledWith({
       sessionID: TARGET_ID,
-      text: `[agent-message from ${SELF_ID}]\nping`,
-      description: "Message from self",
+      text: `[agent-message from ${SELF_ID} | MESSAGE]\nping`,
+      description: "Message from self (MESSAGE)",
       delivery: "queue",
-      resume: undefined,
-      metadata: { from: SELF_ID },
+      resume: true,
+      metadata: { from: SELF_ID, priority: "MESSAGE" },
     })
-    expect(out.content).toBe('delivered (queued) to: Rewriting the metrics pipeline')
+    expect(out.content).toBe('delivered (MESSAGE) to: Rewriting the metrics pipeline')
   })
 
   test("cross-project send without project refuses with the did-you-mean", async () => {
@@ -367,7 +367,7 @@ describe("send", () => {
     synthetic.mockReset()
     const out = await send.execute({ to: "ses_sibling", text: "ping" }, self)
     expect(synthetic).toHaveBeenCalledTimes(1)
-    expect(out.content).toBe('delivered (queued) to: same-project sibling')
+    expect(out.content).toBe('delivered (MESSAGE) to: same-project sibling')
   })
 
   test("role targets verify too: children refuse a value naming another project", async () => {
@@ -393,7 +393,12 @@ describe("tool surface stability", () => {
     }
     expect(send.input.required).toEqual(["to", "text"])
     expect(query.input.required).toEqual(["action"])
+    expect(send.input.properties.priority.enum).toEqual(["MESSAGE", "WARNING", "URGENT"])
+    expect(send.input.properties.wake.type).toBe("boolean")
     expect(send.options).toEqual({ namespace: "team", permission: "team_send", codemode: true })
     expect(query.options).toEqual({ namespace: "team", permission: "team_query", codemode: true })
+    const configure = tools.find((tool) => tool.name === "configure")!
+    expect(configure.options).toEqual({ namespace: "team", permission: "team_configure", codemode: true })
+    expect(configure.input.properties.level.minimum).toBe(0)
   })
 })

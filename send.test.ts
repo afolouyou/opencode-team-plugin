@@ -4,47 +4,128 @@ import type { SessionSyntheticInput } from "@opencode/client"
 import plugin from "./index.ts"
 import { agentMessage } from "./agent-message.ts"
 
-test("shared agent payload preserves full text and stable sender identity", () => {
+const session = (id: string, title: string, parentID?: string, level?: number) => ({
+  id,
+  title,
+  parentID,
+  projectID: "project",
+  metadata: level === undefined ? undefined : { "team.level": level },
+  location: { directory: "/project" },
+  time: { created: 0, updated: 0 },
+})
+
+const SESSIONS: Record<string, ReturnType<typeof session>> = {
+  ses_caller: session("ses_caller", "Caller", "ses_sup", 2),
+  ses_sup: session("ses_sup", "Supervisor", "ses_mgr", 1),
+  ses_mgr: session("ses_mgr", "Manager", undefined, 0),
+  ses_peer: session("ses_peer", "Peer", "ses_sup", 2),
+  ses_worker: session("ses_worker", "Worker", "ses_caller", 3),
+  ses_target: session("ses_target", "Target", undefined, 2),
+}
+
+async function fixture() {
+  const tools: any[] = []
+  const messages: SessionSyntheticInput[] = []
+  const interrupts: unknown[] = []
+  const events: string[] = []
+  await plugin.setup({
+    location: { project: { id: "project" } },
+    tool: { transform: async (register: any) => register({ namespace() {}, add(tool: any) { tools.push(tool) } }) },
+    session: {
+      hook: async () => {},
+      get: async ({ sessionID }: { sessionID: string }) => {
+        const found = SESSIONS[sessionID]
+        if (!found) throw new Error(`no such session: ${sessionID}`)
+        return found
+      },
+      list: async ({ parentID }: { parentID?: string | null }) =>
+        ({ data: Object.values(SESSIONS).filter((item) => (item.parentID ?? null) === (parentID ?? null)) }),
+      synthetic: async (input: SessionSyntheticInput) => {
+        messages.push(input)
+        events.push(`synthetic:${input.delivery}:${input.resume}`)
+      },
+      interrupt: async (input: unknown) => {
+        interrupts.push(input)
+        events.push("interrupt")
+      },
+    },
+  } as any)
+  const send = tools.find((tool) => tool.name === "send")
+  const self = { sessionID: "ses_caller" }
+  return { send, self, messages, interrupts, events }
+}
+
+test("shared agent payload preserves the legacy frame and adds priorities", () => {
   assert.deepEqual(agentMessage({ id: "ses_sender", title: "  Human readable title  " }, "First line\n\nLast line"), {
     text: "[agent-message from ses_sender]\nFirst line\n\nLast line",
     description: "Message from Human readable title",
     metadata: { from: "ses_sender" },
   })
+  assert.deepEqual(agentMessage({ id: "ses_sender", title: "Human readable title" }, "Body", "WARNING"), {
+    text: "[agent-message from ses_sender | WARNING]\nBody",
+    description: "Message from Human readable title (WARNING)",
+    metadata: { from: "ses_sender", priority: "WARNING" },
+  })
   for (const title of [undefined, "", "  "]) {
-    assert.equal(agentMessage({ id: "ses_sender", title }, "").description, "Message from ses_sender")
+    assert.equal(agentMessage({ id: "ses_sender", title }, "", "URGENT").description, "Message from ses_sender (URGENT)")
   }
 })
 
-test("send includes a user-visible description without changing delivery modes", async () => {
-  const tools: any[] = []
-  const messages: SessionSyntheticInput[] = []
-  const interrupts: unknown[] = []
-  let senderTitle: string | undefined = "  Coordinator  "
-  await plugin.setup({
-    location: { project: { id: "caller-project" } },
-    tool: { transform: async (register: any) => register({ namespace() {}, add(tool: any) { tools.push(tool) } }) },
-    session: {
-      hook: async () => {},
-      get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, title: senderTitle, projectID: "caller-project", parentID: "ses_parent" }),
-      synthetic: async (input: SessionSyntheticInput) => { messages.push(input) },
-      interrupt: async (input: unknown) => { interrupts.push(input) },
-    },
-  } as any)
-  const send = tools.find((tool) => tool.name === "send")
-  for (const mode of [undefined, "steer", "interrupt", "park"]) {
-    await send.execute({ to: "ses_target", text: "Visible message\nwith details", mode }, { sessionID: "ses_caller" })
-    const message = messages.at(-1)!
-    assert.equal(message.text, "[agent-message from ses_caller]\nVisible message\nwith details")
-    assert.equal(message.description, "Message from Coordinator")
-    assert.deepEqual(message.metadata, { from: "ses_caller" })
-    assert.equal(message.delivery, mode === "steer" ? "steer" : "queue")
-    assert.equal(message.resume, mode === "park" ? false : undefined)
-  }
+test("priorities map to queue/steer, wake, and interrupt order", async () => {
+  const { send, self, messages, interrupts, events } = await fixture()
+
+  await send.execute({ to: "ses_target", text: "queued" }, self)
+  assert.deepEqual(messages.at(-1), {
+    sessionID: "ses_target",
+    text: "[agent-message from ses_caller | MESSAGE]\nqueued",
+    description: "Message from Caller (MESSAGE)",
+    delivery: "queue",
+    resume: true,
+    metadata: { from: "ses_caller", priority: "MESSAGE" },
+  })
+  assert.deepEqual(events, ["synthetic:queue:true"])
+
+  events.length = 0
+  await send.execute({ to: "ses_target", text: "steer", priority: "WARNING" }, self)
+  assert.deepEqual(events, ["synthetic:steer:true"])
+  assert.deepEqual(interrupts, [])
+
+  events.length = 0
+  await send.execute({ to: "ses_target", text: "stop", priority: "URGENT" }, self)
+  assert.deepEqual(events, ["interrupt", "synthetic:steer:true"])
   assert.deepEqual(interrupts, [{ sessionID: "ses_target", resume: false }])
-  for (const title of [undefined, "  "]) {
-    senderTitle = title
-    await send.execute({ to: "ses_target", text: "Full message body" }, { sessionID: "ses_caller" })
-    assert.equal(messages.at(-1)!.description, "Message from ses_caller")
-    assert.equal(messages.at(-1)!.text, "[agent-message from ses_caller]\nFull message body")
-  }
+})
+
+test("wake false parks the message without scheduling a run", async () => {
+  const { send, self, messages } = await fixture()
+  const out = await send.execute({ to: "ses_target", text: "later", wake: false }, self)
+  assert.equal(messages.at(-1)!.delivery, "queue")
+  assert.equal(messages.at(-1)!.resume, false)
+  assert.equal(out.content, "parked (MESSAGE) to: Target")
+})
+
+test("hierarchy verbs resolve up, down, and peers", async () => {
+  const { send, self, messages } = await fixture()
+  await send.execute({ to: "up", text: "report" }, self)
+  assert.equal(messages.at(-1)!.sessionID, "ses_sup")
+  await send.execute({ to: "down", text: "delegate" }, self)
+  assert.equal(messages.at(-1)!.sessionID, "ses_worker")
+  await send.execute({ to: "peers", text: "coordinate" }, self)
+  assert.equal(messages.at(-1)!.sessionID, "ses_peer")
+})
+
+test("up refuses at the top of the hierarchy", async () => {
+  const { send } = await fixture()
+  await assert.rejects(
+    send.execute({ to: "up", text: "report" }, { sessionID: "ses_mgr" }),
+    /no superior/,
+  )
+})
+
+test("a failed target preserves its original error", async () => {
+  const { send, self } = await fixture()
+  await assert.rejects(
+    send.execute({ to: "ses_missing", text: "nowhere" }, self),
+    /no such session: ses_missing/,
+  )
 })

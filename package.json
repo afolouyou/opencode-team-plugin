@@ -1,15 +1,15 @@
 {
   "name": "opencode-team-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Agent-to-agent messaging, session spawning and inspection for OpenCode, plus /session-id and /list-agents TUI commands",
+  "description": "Agent-to-agent messaging with priorities, session spawning/inspection, team hierarchy and model switching for OpenCode, plus /session-id and /list-agents TUI commands",
   "main": "index.ts",
   "exports": {
     ".": "./index.ts",
     "./tui": "./tui.tsx"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test send.test.ts spawn.test.ts compatibility.test.ts",
+    "test": "node --experimental-strip-types --test send.test.ts spawn.test.ts configure.test.ts hierarchy.test.ts compatibility.test.ts",
     "typecheck": "bun x tsc"
   },
   "dependencies": {
@@ -22,7 +22,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jabr/opencode-team-plugin.git"
+    "url": "git+https://github.com/afolouyou/opencode-team-plugin.git"
   },
   "keywords": [
     "opencode",

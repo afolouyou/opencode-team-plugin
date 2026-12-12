@@ -14,6 +14,7 @@ import process from "node:process"
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
 import type { SessionInfo } from "@opencode/client"
+import { sessionLevel } from "./hierarchy.ts"
 
 // How long the session-ID toast stays up: long enough to read and
 // mouse-select, short enough not to linger.
@@ -191,9 +192,11 @@ function treeCommand(context: Context): KeymapCommand {
         title: "Agent tree",
         options: rows.map(({ session, category }) => {
           const pending = sessions.pending.list(session.id).length
+          const level = sessionLevel(session)
           const facts = [
             sessionStatus(context, session.id),
             session.agent,
+            level === undefined ? "L?" : `L${level}`,
             pending > 0 ? `inbox:${pending}` : null,
             session.id,
           ].filter((fact) => fact != null)
