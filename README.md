@@ -4,9 +4,9 @@ Agent-to-agent messaging for [OpenCode](https://opencode.ai) V2. One plugin
 package gives every session four tools — `team_spawn` to create sessions,
 `team_send` to deliver prioritized messages, `team_query` to inspect and
 monitor them, and `team_configure` to switch models and assign team levels —
-plus two TUI commands: `/session-id` to copy the focused session's ID, and
-`/list-agents` to show its agent family (parent, siblings, children) with
-status and level.
+plus TUI commands: `/session-id` to copy the focused session's ID,
+`/list-agents` (alias `/team`) for the agent tree and per-session actions, and
+`/team-init` to mark the focused session as the team top-level.
 
 Sessions (parents, children, siblings) can coordinate directly instead of
 routing everything through the human's composer. Message priorities control
@@ -19,20 +19,33 @@ native "who reports to whom" for addressing and administration.
 Install from GitHub (this package is **not** published to npm):
 
 ```sh
-opencode plugin add github:afolouyou/opencode-team-plugin
+opencode plugin add github:afolouyou/opencode-team-plugin#v0.2.1
 ```
 
 Or reference it directly in `opencode.json` — as a Git package spec or a local
-path:
+path. Pin a tag for reproducible installs; use `#main` to track the branch:
 
 ```jsonc
 {
   "plugins": [
-    "github:afolouyou/opencode-team-plugin",
+    "github:afolouyou/opencode-team-plugin#v0.2.1",
     // or: "../libs/opencode-team-plugin"
   ]
 }
 ```
+
+## Quick start
+
+1. Install the plugin (above), then reload OpenCode if it was already running.
+2. In the session that should manage the team, run `/team-init` — or simply
+   start using it: an unranked root session is treated as level 0.
+3. Ask the manager agent to spawn reports, e.g. "spawn a supervisor at level 1
+   and a worker under it at level 2", or call `team_spawn` directly.
+4. Run `/list-agents` (alias `/team`) to see the tree with status, level,
+   model and pending priorities. Select a session to open it, copy its ID,
+   change its model or level, or send it a message as the human.
+5. On the agent side, `team_send` uses `priority` to choose when the target
+   reads the message and `up`/`down`/`peers` for hierarchy addressing.
 
 ## Tools
 
@@ -187,6 +200,9 @@ there is no upper bound). Levels are session data, not host permissions.
 
 - `team_spawn` sets a level by default: roots inherit the caller's level,
   children get caller + 1. An explicit `level` wins.
+- A root with no explicit level is treated as level 0 — the top of its own
+  team — so the human's main session can administer spawned reports without a
+  setup step. `/team-init` writes the explicit `0` when you want it stable.
 - `team_send` resolves `up`, `down`, and `peers` against the session tree. A
   session without a level keeps the legacy parent/children fallback.
 - The context hook tells every agent its level and the three verbs, so it does
@@ -210,7 +226,8 @@ provenance and priority ride **in the text**:
 
 A context hook teaches every agent what the frame means: a user turn starting
 `[agent-message from ses_…` is a durable message from another AI agent
-session, **not** the human user. The header priority says when it arrived:
+session, **not** the human user; a turn starting `[human-message` was sent by
+the human through the team TUI. The header priority says when it arrived:
 `MESSAGE` was queued after the target's work, `WARNING` is mid-run guidance
 (the run continued), and `URGENT` means the target's run was stopped and the
 message started a fresh one. Treat the sender as a coordinating peer: honor
@@ -245,25 +262,40 @@ TUI also ships a built-in palette command for this ("Copy session ID" under
 "Session"), but it is palette-only — `/session-id` is the fast path from the
 composer.
 
-### `/list-agents`
+### `/list-agents` (alias `/team`)
 
 Also "Show agent tree" in the command palette (group "Team"): opens a select
 dialog listing the focused session's agent family — itself, its parent, its
 siblings, and its children (oldest first within each group). A root session
 has no parent or siblings by definition, so its other top-level project
 sessions are listed instead (most recently updated first). Each row shows
-the session's status, agent, team level (`L2`, or `L?` when unset), queued
-inbox count, and full ID:
+status, agent, team level (`L2`, or `L?` when unset), model, queued inbox
+count with pending priorities (`inbox:2 (1 URGENT)`), and the full ID:
 
 - **status** — `running`, `idle`, or the blocked-but-running distinction:
   `blocked:permission` (stuck on a permission ask) or `blocked:form` (stuck
   on a form), which is the "busy but cannot progress" state.
-- **selection** — pressing Enter copies that session's ID (what
-  `/session-id` does for the focused session, generalized); Esc dismisses.
+- **actions** — selecting a session opens a small menu: open the session,
+  copy the ID, change the model, change the team level, or send it a message.
+  These are human actions: they bypass the agent-side hierarchy checks in
+  `team_configure`. Model/level changes take effect on the next call/run.
+- **send as the human** — the message uses the frame
+  `[human-message | PRIORITY]` (not an agent frame) and offers the same
+  `MESSAGE`/`WARNING`/`URGENT` choices. `URGENT` asks for confirmation first
+  and stops the target's active run.
 
-Both commands are strictly local: no prompts submitted, no model turns —
-state comes from the TUI's client-side session store, which the host keeps
-live-synced.
+While the focused session is open, an incoming `URGENT` team message shows a
+warning toast (messages sent by the human from the TUI are excluded).
+
+### `/team-init`
+
+Also "Set this session as team top-level" in the palette: writes
+`metadata["team.level"] = 0` on the focused session. The server already treats
+an unranked root as level 0; this command makes it explicit and stable.
+
+All TUI commands are strictly local unless an action explicitly calls the
+session API (model/level/message actions): no model turns are started, and
+state comes from the TUI's live session store.
 
 ## Permissions
 

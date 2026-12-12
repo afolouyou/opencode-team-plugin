@@ -13,8 +13,9 @@ import { spawnSync } from "node:child_process"
 import process from "node:process"
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
-import type { SessionInfo } from "@opencode/client"
-import { sessionLevel } from "./hierarchy.ts"
+import type { SessionInboxInfo, SessionInfo } from "@opencode/client"
+import { deliveryFor, type Priority } from "./agent-message.ts"
+import { effectiveLevel } from "./hierarchy.ts"
 
 // How long the session-ID toast stays up: long enough to read and
 // mouse-select, short enough not to linger.
@@ -77,6 +78,191 @@ function copySessionId(context: Context, sessionID: string): void {
   })
 }
 
+function levelLabel(level: number | undefined): string {
+  return level === undefined ? "L?" : `L${level}`
+}
+
+function modelLabel(session: SessionInfo): string | undefined {
+  const model = session.model
+  if (!model) return undefined
+  return `${model.id}${model.variant ? `#${model.variant}` : ""}`
+}
+
+// Pending-message priorities ride in the synthetic metadata. Surface a
+// compact count so "inbox:2" does not hide an urgent item.
+function pendingPriorities(pending: SessionInboxInfo[]): string[] {
+  const counts = new Map<string, number>()
+  for (const item of pending) {
+    if (item.type !== "user" && item.type !== "synthetic") continue
+    const priority = item.payload.metadata?.priority
+    if (typeof priority !== "string") continue
+    counts.set(priority, (counts.get(priority) ?? 0) + 1)
+  }
+  return [...counts].map(([priority, count]) => (count > 1 ? `${priority}×${count}` : priority))
+}
+
+// Change the model of an existing session from the TUI. The client picks up
+// the switch on the next call/run; no model turn is started here.
+async function changeModel(context: Context, session: SessionInfo): Promise<void> {
+  const output = await context.client.model
+    .list({ location: { directory: session.location.directory }, types: ["chat"] })
+    .catch((error: unknown) => {
+      context.ui.toast.show({ title: "Could not list models", message: String(error), variant: "warning" })
+      return undefined
+    })
+  if (!output) return
+
+  type ModelChoice = { providerID: string; id: string; variant?: string }
+  const options: Array<{ title: string; value: ModelChoice }> = output.data
+    .filter((model) => model.enabled)
+    .flatMap((model) => {
+      const base: ModelChoice = { providerID: model.providerID, id: model.id }
+      return [
+        { title: `${model.providerID}/${model.id}`, value: base },
+        ...(model.variants ?? []).map((variant) => ({
+          title: `${model.providerID}/${model.id} · ${variant.id}`,
+          value: { ...base, variant: variant.id },
+        })),
+      ]
+    })
+  if (options.length === 0) {
+    context.ui.toast.show({ message: "No chat models available", variant: "warning" })
+    return
+  }
+
+  const model = await context.ui.dialog.select<ModelChoice>({
+    title: `Model for ${session.title || session.id}`,
+    options,
+  })
+  if (!model) return
+  const confirmed = await context.ui.dialog.confirm({
+    title: "Switch model?",
+    message: `${session.title || session.id} → ${model.providerID}/${model.id}${model.variant ? ` · ${model.variant}` : ""}`,
+    label: { confirm: "Switch", cancel: "Cancel" },
+  })
+  if (!confirmed) return
+
+  try {
+    await context.client.session.switchModel({ sessionID: session.id, model })
+    await context.data.session.sync(session.id).catch(() => {})
+    context.ui.toast.show({
+      title: "Model switched",
+      message: `${session.title || session.id} uses ${model.id}${model.variant ? ` · ${model.variant}` : ""} from the next call`,
+      variant: "success",
+    })
+  } catch (error) {
+    context.ui.toast.show({ title: "Model switch failed", message: String(error), variant: "warning" })
+  }
+}
+
+// The human is the root of authority, so this bypasses the agent-side
+// hierarchy checks in team_configure. The written level still drives the
+// agents' own addressing and authority.
+async function changeLevel(context: Context, session: SessionInfo): Promise<void> {
+  const current = effectiveLevel(session)
+  const input = await context.ui.dialog.prompt({
+    title: "Team level",
+    description: "0 is the top; higher numbers are more subordinate.",
+    placeholder: "0",
+    value: current === undefined ? "" : String(current),
+  })
+  if (input === undefined) return
+  const raw = input.trim()
+  if (raw === "") return
+  const level = Number(raw)
+  if (!Number.isInteger(level) || level < 0) {
+    context.ui.toast.show({ message: "Level must be a non-negative integer", variant: "warning" })
+    return
+  }
+
+  try {
+    await context.client.session.update({
+      sessionID: session.id,
+      metadata: { ...(session.metadata ?? {}), "team.level": level },
+    })
+    await context.data.session.sync(session.id).catch(() => {})
+    context.ui.toast.show({
+      title: "Team level updated",
+      message: `${session.title || session.id} is L${level}`,
+      variant: "success",
+    })
+  } catch (error) {
+    context.ui.toast.show({ title: "Level update failed", message: String(error), variant: "warning" })
+  }
+}
+
+// Send as the human, not as an agent: the frame is [human-message | …], so
+// the receiving model can tell the difference. Priorities use the same
+// queue/steer/interrupt contract as team_send.
+async function sendMessage(context: Context, session: SessionInfo): Promise<void> {
+  const text = await context.ui.dialog.prompt({
+    title: `Message to ${session.title || session.id}`,
+    description: "Sent as the human, not as an agent message.",
+  })
+  if (text === undefined || text.trim() === "") return
+
+  const priority = await context.ui.dialog.select<Priority>({
+    title: "Message priority",
+    current: "MESSAGE",
+    options: [
+      { title: "MESSAGE", value: "MESSAGE", description: "Delivered after the target's current run ends." },
+      { title: "WARNING", value: "WARNING", description: "Delivered at the next step boundary; the run continues." },
+      { title: "URGENT", value: "URGENT", description: "Stops the target's run first, then starts a fresh one." },
+    ],
+  })
+  if (!priority) return
+
+  const plan = deliveryFor(priority, true)
+  if (plan.interrupt) {
+    const confirmed = await context.ui.dialog.confirm({
+      title: "Interrupt the target?",
+      message: "URGENT stops the target's active run before delivering this message.",
+      label: { confirm: "Stop and send", cancel: "Cancel" },
+    })
+    if (!confirmed) return
+  }
+
+  try {
+    if (plan.interrupt) await context.client.session.interrupt({ sessionID: session.id, resume: false })
+    await context.client.session.synthetic({
+      sessionID: session.id,
+      text: `[human-message | ${priority}]\n${text}`,
+      description: `Message from the human (${priority})`,
+      metadata: { from: "human", priority },
+      delivery: plan.delivery,
+      resume: plan.resume,
+    })
+    await context.data.session.sync(session.id).catch(() => {})
+    context.ui.toast.show({
+      title: "Message sent",
+      message: `${priority} to ${session.title || session.id}`,
+      variant: "success",
+    })
+  } catch (error) {
+    context.ui.toast.show({ title: "Send failed", message: String(error), variant: "warning" })
+  }
+}
+
+async function pickAction(context: Context, session: SessionInfo): Promise<void> {
+  const action = await context.ui.dialog.select<string>({
+    title: `${session.title || session.id} · ${levelLabel(effectiveLevel(session))}`,
+    placeholder: "Choose an action",
+    options: [
+      { title: "Open session", value: "open", description: "Switch the TUI to this session." },
+      { title: "Copy session ID", value: "copy", description: "Copy the ses_… ID." },
+      { title: "Change model", value: "model", description: "Choose a chat model for this session." },
+      { title: "Change team level", value: "level", description: "Human override; 0 is the top." },
+      { title: "Send message", value: "send", description: "Send as the human with a message priority." },
+    ],
+  })
+  if (!action) return
+  if (action === "open") context.ui.router.navigate({ type: "session", sessionID: session.id })
+  else if (action === "copy") copySessionId(context, session.id)
+  else if (action === "model") await changeModel(context, session)
+  else if (action === "level") await changeLevel(context, session)
+  else if (action === "send") await sendMessage(context, session)
+}
+
 // /session-id — copy the focused session's ID to the clipboard and show it.
 // The CLI's `opencode session delete/export` and the team tools all want
 // ses_… IDs. The TUI ships a built-in palette command for this
@@ -105,6 +291,51 @@ function sessionIdCommand(context: Context): KeymapCommand {
   }
 }
 
+// /team-init — make the focused session the explicit top of its team. The
+// server treats an unranked root as level 0 already; this writes the level
+// when the user wants it visible and stable.
+function initCommand(context: Context): KeymapCommand {
+  return {
+    id: "team.init",
+    title: "Set this session as team top-level",
+    description: "Write team.level 0 on the focused session",
+    group: "Team",
+    bind: false,
+    palette: true,
+    slash: { name: "team-init" },
+    run: async () => {
+      const route = context.ui.router.current()
+      if (route.type !== "session") {
+        context.ui.toast.show({ message: "No session is open", variant: "warning" })
+        return
+      }
+      const session = context.data.session.get(route.sessionID)
+      if (!session) {
+        context.ui.toast.show({ message: "Session not found", variant: "warning" })
+        return
+      }
+      if (session.metadata?.["team.level"] === 0) {
+        context.ui.toast.show({ message: "This session is already L0", variant: "success" })
+        return
+      }
+      try {
+        await context.client.session.update({
+          sessionID: session.id,
+          metadata: { ...(session.metadata ?? {}), "team.level": 0 },
+        })
+        await context.data.session.sync(session.id).catch(() => {})
+        context.ui.toast.show({
+          title: "Team level set",
+          message: `${session.title || session.id} is L0`,
+          variant: "success",
+        })
+      } catch (error) {
+        context.ui.toast.show({ title: "Could not set level", message: String(error), variant: "warning" })
+      }
+    },
+  }
+}
+
 // Per-session status for the tree. Beyond idle/running, surfaces the
 // blocked-but-running distinction: a session stuck on a permission ask or a
 // form is busy yet cannot progress until it is answered.
@@ -115,21 +346,21 @@ function sessionStatus(context: Context, sessionID: string): string {
   return data.status(sessionID)
 }
 
-// /list-agents — the focused session's agent family: itself, its parent,
-// its siblings, and its children, each with status, agent, queued inbox
-// count, and full ID. A root session (no parent) has no siblings by
-// definition, so its other top-level project sessions are listed instead.
-// Selecting a row copies that session's ID (what /session-id does for the
-// focused session, generalized).
+// /list-agents — the focused session's agent family: itself, its parent, its
+// siblings, and its children, each with status, agent, level, model, queued
+// inbox count/priorities, and full ID. A root session (no parent) has no
+// siblings by definition, so its other top-level project sessions are listed
+// instead. Selecting a row opens a small action menu (open, copy, model,
+// level, send).
 function treeCommand(context: Context): KeymapCommand {
   return {
     id: "team.tree",
     title: "Show agent tree",
-    description: "Parent, siblings, and children of the focused session with status",
+    description: "Parent, siblings, and children of the focused session with status and level",
     group: "Team",
     bind: false,
     palette: true,
-    slash: { name: "list-agents" },
+    slash: { name: "list-agents", aliases: ["team"] },
     run: async () => {
       // Slash commands are typed in a session composer, so the focused route
       // is the session they belong to — except from the palette on home.
@@ -169,10 +400,10 @@ function treeCommand(context: Context): KeymapCommand {
 
       const rows = [
         ...(self ? [{ session: self, category: "this session" }] : []),
-        ...(parent ? [{ session: parent, category: "parent" }] : []),
-        ...siblings.map((session) => ({ session, category: "siblings" })),
-        ...children.map((session) => ({ session, category: "children" })),
-        ...others.map((session) => ({ session, category: "other sessions" })),
+        ...(parent ? [{ session: parent, category: parent.parentID ? "up" : "top" }] : []),
+        ...siblings.map((session) => ({ session, category: "peers" })),
+        ...children.map((session) => ({ session, category: "reports" })),
+        ...others.map((session) => ({ session, category: "other roots" })),
       ]
       // Blocked-state data is event-synced, but refresh it for the handful of
       // sessions about to be shown; a stale "running" would hide a stuck ask.
@@ -189,16 +420,16 @@ function treeCommand(context: Context): KeymapCommand {
         return
       }
       const pick = await context.ui.dialog.select<string>({
-        title: "Agent tree",
+        title: "Agent tree — L0 is the top; higher is more subordinate",
         options: rows.map(({ session, category }) => {
-          const pending = sessions.pending.list(session.id).length
-          const level = sessionLevel(session)
+          const pending = sessions.pending.list(session.id)
+          const priorities = pendingPriorities(pending)
           const facts = [
             sessionStatus(context, session.id),
             session.agent,
-            level === undefined ? "L?" : `L${level}`,
-            pending > 0 ? `inbox:${pending}` : null,
-            session.id,
+            levelLabel(effectiveLevel(session)),
+            modelLabel(session),
+            pending.length > 0 ? `inbox:${pending.length}${priorities.length ? ` (${priorities.join(", ")})` : ""}` : null,
           ].filter((fact) => fact != null)
           return {
             title: session.title || session.id,
@@ -207,16 +438,23 @@ function treeCommand(context: Context): KeymapCommand {
             // Two lines per entry: the leading break drops the metadata
             // under the title instead of cramming everything on one line.
             description: `\n${facts.join(" · ")}`,
+            footer: session.id,
           }
         }),
       })
-      if (pick) copySessionId(context, pick)
+      if (!pick) return
+      const picked = sessions.get(pick)
+      if (!picked) {
+        context.ui.toast.show({ message: "Session not found", variant: "warning" })
+        return
+      }
+      await pickAction(context, picked)
     },
   }
 }
 
 // Every team command, in registration order.
-const COMMANDS: Array<(context: Context) => KeymapCommand> = [sessionIdCommand, treeCommand]
+const COMMANDS: Array<(context: Context) => KeymapCommand> = [sessionIdCommand, initCommand, treeCommand]
 
 export default Plugin.define({
   id: "team.cli",
@@ -236,6 +474,27 @@ export default Plugin.define({
       context.ui.tabs.open(event.data.sessionID)
     })
 
+    // Surface URGENT team messages in the focused session. Enqueued is the
+    // durable admission, so this fires even if the target is busy and has
+    // not read the message yet. Messages sent from this TUI carry from:
+    // "human" and are skipped to avoid self-notification.
+    const onUrgent = context.data.on("session.inbox.enqueued", (event) => {
+      const item = event.data.item
+      if (item.type !== "user" && item.type !== "synthetic") return
+      const metadata = item.payload.metadata as Record<string, unknown> | undefined
+      if (metadata?.priority !== "URGENT" || metadata.from === "human") return
+      const route = context.ui.router.current()
+      if (route.type !== "session" || route.sessionID !== event.data.sessionID) return
+      const session = context.data.session.get(event.data.sessionID)
+      const description = item.type === "synthetic" ? item.payload.description : undefined
+      context.ui.toast.show({
+        title: "URGENT team message",
+        message: description || (session?.title ? `Message for ${session.title}` : "An agent sent an urgent message"),
+        variant: "warning",
+        duration: TOAST_MS,
+      })
+    })
+
     // Keymap layers are owned by a rendering component: registering one
     // directly in setup() throws "Keymap.Provider is missing". The `app` slot
     // mounts once at the app root and contributes nothing visible — it exists
@@ -253,6 +512,7 @@ export default Plugin.define({
 
     return () => {
       onSessionCreated()
+      onUrgent()
       slot?.()
     }
   },

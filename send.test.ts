@@ -122,6 +122,14 @@ test("up refuses at the top of the hierarchy", async () => {
   )
 })
 
+test("unknown non-session targets refuse with the verb list", async () => {
+  const { send, self } = await fixture()
+  await assert.rejects(
+    send.execute({ to: "manager", text: "hello" }, self),
+    /unknown target "manager".*use "up", "down", "peers"/,
+  )
+})
+
 test("a failed target preserves its original error", async () => {
   const { send, self } = await fixture()
   await assert.rejects(

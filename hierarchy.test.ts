@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import type { SessionInfo } from "@opencode/client"
 import {
   directReports,
+  effectiveLevel,
   levelAssignmentError,
   mayConfigure,
   nearestSuperior,
@@ -31,6 +32,8 @@ const sessions: Record<string, SessionInfo> = {
   deep: session("deep", "worker", 3),
   legacy: session("legacy", "mgr"),
   sideways: session("sideways", "mgr", 0),
+  legacyRoot: session("legacyRoot"),
+  legacyChild: session("legacyChild", "legacyRoot"),
 }
 
 const reader = {
@@ -54,6 +57,13 @@ test("sessionLevel accepts non-negative integers and ignores anything else", () 
   assert.equal(sessionLevel({ metadata: { "team.level": 1.5 } }), undefined)
 })
 
+test("an unranked root is effectively level 0; an unranked child is unranked", () => {
+  assert.equal(effectiveLevel(session("x")), 0)
+  assert.equal(effectiveLevel(session("x", "parent")), undefined)
+  assert.equal(effectiveLevel(session("x", undefined, 2)), 2)
+  assert.equal(effectiveLevel(session("x", "parent", 2)), 2)
+})
+
 test("up is the nearest ancestor with a lower level", async () => {
   assert.equal((await nearestSuperior(reader, sessions.worker))?.id, "sup")
   assert.equal((await nearestSuperior(reader, sessions.sup))?.id, "mgr")
@@ -73,7 +83,7 @@ test("down is direct reports that are below the caller", async () => {
 
 test("peers are same-level siblings, or same-level roots for a root", async () => {
   assert.deepEqual((await peers(reader, sessions.worker)).map((item) => item.id), ["worker2"])
-  assert.deepEqual((await peers(reader, sessions.mgr)).map((item) => item.id), ["mgr2"])
+  assert.deepEqual((await peers(reader, sessions.mgr)).map((item) => item.id), ["mgr2", "legacyRoot"])
   assert.deepEqual((await peers(reader, sessions.sup)).map((item) => item.id), ["sup2"])
 })
 
@@ -90,6 +100,16 @@ test("unranked sessions can be adopted by a ranked ancestor", async () => {
   assert.equal((await mayConfigure(reader, sessions.mgr, sessions.legacy)).allowed, true)
   assert.equal((await mayConfigure(reader, sessions.legacy, sessions.worker)).allowed, false)
   assert.equal((await mayConfigure(reader, sessions.sup, sessions.legacy)).allowed, false)
+})
+
+test("an unranked root is the top of its own team", async () => {
+  assert.equal((await mayConfigure(reader, sessions.legacyRoot, sessions.worker)).allowed, true)
+  assert.equal((await mayConfigure(reader, sessions.legacyRoot, sessions.legacyChild)).allowed, true)
+  assert.equal((await mayConfigure(reader, sessions.legacyChild, sessions.worker)).allowed, false)
+  assert.equal(levelAssignmentError(sessions.legacyRoot, 1), undefined)
+  assert.match(levelAssignmentError(sessions.legacyRoot, 0)!, /greater than your own level/)
+  assert.equal((await directReports(reader, sessions.legacyRoot)).map((item) => item.id).join(","), "legacyChild")
+  assert.deepEqual((await peers(reader, sessions.legacyRoot)).map((item) => item.id).sort(), ["mgr", "mgr2"])
 })
 
 test("a new level must stay below the caller", () => {

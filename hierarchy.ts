@@ -9,6 +9,15 @@ export function sessionLevel(session: Pick<SessionInfo, "metadata">): number | u
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined
 }
 
+/**
+ * A root without an explicit level is the top of its own team. Treating it as
+ * level 0 bootstraps the human's main session without writing metadata; an
+ * unranked child keeps the legacy parent/children fallback.
+ */
+export function effectiveLevel(session: Pick<SessionInfo, "metadata" | "parentID">): number | undefined {
+  return sessionLevel(session) ?? (session.parentID ? undefined : 0)
+}
+
 /** The slice of the session API the hierarchy helpers need. */
 export type SessionReader = {
   get(input: { sessionID: string }): Promise<SessionInfo>
@@ -24,7 +33,7 @@ const FAMILY_LIMIT = 100
  * A caller without a level keeps the legacy meaning of "up" (its parent).
  */
 export async function nearestSuperior(sessions: SessionReader, caller: SessionInfo): Promise<SessionInfo | undefined> {
-  const callerLevel = sessionLevel(caller)
+  const callerLevel = effectiveLevel(caller)
   let current = caller
   const seen = new Set<string>([caller.id])
   while (current.parentID) {
@@ -32,7 +41,7 @@ export async function nearestSuperior(sessions: SessionReader, caller: SessionIn
     seen.add(current.parentID)
     const parent = await sessions.get({ sessionID: current.parentID })
     if (callerLevel === undefined) return parent
-    const parentLevel = sessionLevel(parent)
+    const parentLevel = effectiveLevel(parent)
     if (parentLevel !== undefined && parentLevel < callerLevel) return parent
     current = parent
   }
@@ -50,11 +59,11 @@ export async function directReports(sessions: SessionReader, caller: SessionInfo
     archived: false,
     limit: FAMILY_LIMIT,
   })
-  const callerLevel = sessionLevel(caller)
+  const callerLevel = effectiveLevel(caller)
   return data.filter((session) => {
     if (session.id === caller.id) return false
     if (callerLevel === undefined) return true
-    const level = sessionLevel(session)
+    const level = effectiveLevel(session)
     return level === undefined || level > callerLevel
   })
 }
@@ -70,8 +79,8 @@ export async function peers(sessions: SessionReader, caller: SessionInfo): Promi
     archived: false,
     limit: FAMILY_LIMIT,
   })
-  const callerLevel = sessionLevel(caller)
-  return data.filter((session) => session.id !== caller.id && sessionLevel(session) === callerLevel)
+  const callerLevel = effectiveLevel(caller)
+  return data.filter((session) => session.id !== caller.id && effectiveLevel(session) === callerLevel)
 }
 
 async function isDescendant(sessions: SessionReader, ancestorID: string, target: SessionInfo): Promise<boolean> {
@@ -97,11 +106,11 @@ export async function mayConfigure(
   target: SessionInfo,
 ): Promise<{ allowed: boolean; reason?: string }> {
   if (target.id === caller.id) return { allowed: true }
-  const callerLevel = sessionLevel(caller)
+  const callerLevel = effectiveLevel(caller)
   if (callerLevel === undefined) {
     return { allowed: false, reason: "you have no team level; only a ranked session can configure others" }
   }
-  const targetLevel = sessionLevel(target)
+  const targetLevel = effectiveLevel(target)
   if (targetLevel === undefined) {
     return (await isDescendant(sessions, caller.id, target))
       ? { allowed: true }
@@ -116,7 +125,7 @@ export async function mayConfigure(
 
 /** A new level for a subordinate must stay strictly below the caller. */
 export function levelAssignmentError(caller: SessionInfo, level: number): string | undefined {
-  const callerLevel = sessionLevel(caller)
+  const callerLevel = effectiveLevel(caller)
   if (callerLevel === undefined) return "you have no team level; only a ranked session can assign levels"
   if (level <= callerLevel) return `the new level must be greater than your own level (${callerLevel})`
   return undefined

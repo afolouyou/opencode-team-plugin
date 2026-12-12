@@ -192,6 +192,7 @@ test("the context hook injects the priority contract and the caller's level", as
   assert.match(text, /MESSAGE = queued after your work/)
   assert.match(text, /WARNING = mid-run guidance/)
   assert.match(text, /URGENT = your run was stopped/)
+  assert.match(text, /\[human-message/)
   assert.match(text, /Your team level is 2/)
   assert.match(text, /team_send to "up"/)
 })

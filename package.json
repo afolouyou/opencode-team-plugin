@@ -1,8 +1,8 @@
 {
   "name": "opencode-team-plugin",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
-  "description": "Agent-to-agent messaging with priorities, session spawning/inspection, team hierarchy and model switching for OpenCode, plus /session-id and /list-agents TUI commands",
+  "description": "Agent-to-agent messaging with priorities, team hierarchy, model switching and TUI controls for OpenCode, plus /session-id, /list-agents and /team-init commands",
   "main": "index.ts",
   "exports": {
     ".": "./index.ts",

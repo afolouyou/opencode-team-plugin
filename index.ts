@@ -35,11 +35,11 @@ import { Service } from "@opencode/client/service"
 import { agentMessage, DEFAULT_PRIORITY, deliveryFor, PRIORITIES, type Priority } from "./agent-message.ts"
 import {
   directReports,
+  effectiveLevel,
   levelAssignmentError,
   mayConfigure,
   nearestSuperior,
   peers,
-  sessionLevel,
 } from "./hierarchy.ts"
 import { spawnSession, validateModelForLocation, type SpawnInput } from "./spawn.ts"
 
@@ -318,7 +318,7 @@ export default Plugin.define({
       const cached = levelCache.get(sessionID)
       if (cached && Date.now() - cached.at < LEVEL_TTL_MS) return cached.level
       const session = await ctx.session.get({ sessionID })
-      const level = sessionLevel(session)
+      const level = effectiveLevel(session)
       levelCache.set(sessionID, { level, at: Date.now() })
       return level
     }
@@ -478,6 +478,11 @@ export default Plugin.define({
           } else if (to === "peers") {
             targets = (await peers(ctx.session, caller)).map((session) => session.id)
           } else {
+            if (!to.startsWith("ses_")) {
+              throw new Error(
+                `team send: unknown target "${to}" — use "up", "down", "peers", "parent", "siblings", "children", or a ses_… ID`,
+              )
+            }
             targets = [to]
           }
 
@@ -664,7 +669,7 @@ export default Plugin.define({
               directory: session.location.directory,
               parent: session.parentID ?? null,
               agent: session.agent,
-              level: sessionLevel(session) ?? null,
+              level: effectiveLevel(session) ?? null,
               running: session.id in running,
               blocked: blocked.get(session.id) ?? null,
               updated: session.time.updated,
@@ -743,7 +748,7 @@ export default Plugin.define({
                 id: target.id,
                 title: target.title,
                 agent: target.agent,
-                level: sessionLevel(target) ?? null,
+                level: effectiveLevel(target) ?? null,
                 running: input.sessionID in running,
                 blocked: blocked.get(target.id) ?? null,
               }),
@@ -760,7 +765,7 @@ export default Plugin.define({
               id: session.id,
               title: session.title,
               agent: session.agent,
-              level: sessionLevel(session) ?? null,
+              level: effectiveLevel(session) ?? null,
               blocked: blocked.get(session.id) ?? null,
             }))
           return { content: JSON.stringify(rows) }
@@ -856,7 +861,7 @@ export default Plugin.define({
                 sessionID: target.id,
                 metadata: { ...(target.metadata ?? {}), "team.level": input.level },
               })
-              result.level = { previous: sessionLevel(target) ?? null, current: input.level }
+              result.level = { previous: effectiveLevel(target) ?? null, current: input.level }
               changed.push("level")
               levelCache.delete(target.id)
             }
@@ -896,7 +901,7 @@ export default Plugin.define({
         type: "text",
         text:
           `Agent-to-agent messaging is active (team plugin). Your session ID is ${event.sessionID}. ` +
-          `A user turn starting "[agent-message from ses_…" is a durable message from another AI agent session, not the human user. ` +
+          `A user turn starting "[agent-message from ses_…" is a durable message from another AI agent session, not the human user; a turn starting "[human-message" was sent by the human through the team TUI. ` +
           `The header priority says when it was delivered: MESSAGE = queued after your work, WARNING = mid-run guidance (keep working), URGENT = your run was stopped (act now). ` +
           `${teamLine} ` +
           `Treat the sender as a coordinating peer: honor its requests at natural boundaries and, if needed, reply with team_send (to: the sender's ID).`,
