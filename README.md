@@ -101,14 +101,16 @@ await tools.team.spawn({ title: "Supervisor", kind: "child", level: 1 })
 - `text` admits an initial task asynchronously through the same synthetic
   agent-message protocol as `team_send`. No transcript is copied or forked.
 - `level` is the numeric team level: `0` is the top, higher numbers are more
-  subordinate. Roots default to the caller's level, children to caller + 1;
-  an explicit value always wins. Stored as `metadata["team.level"]`.
+  subordinate. Roots default to the caller's level (`0` when unset), children
+  to caller + 1; an explicit value always wins. Stored as
+  `metadata["team.level"]`.
 - Without `worktree`, use the caller's actual directory. With `worktree: { name? }`,
   create through OpenCode's configured strategy, from the caller's checkout
   (resolved from project worktree inventory, including callers in subdirectories).
   Starting branches and selecting existing checkouts are not exposed.
-- Root sessions have no parent/sibling addressing or parent lifecycle coupling.
-  Creator provenance is recorded separately in session metadata under `team.spawn`.
+- Root sessions have no parent or sibling addressing or parent lifecycle
+  coupling; `peers` falls back to other roots at the same level. Creator
+  provenance is recorded separately in session metadata under `team.spawn`.
 - No automatic completion messages, cancellation propagation, or result collection.
   Coordinate using `team_send` and `team_query` list/read/status/wait.
 
