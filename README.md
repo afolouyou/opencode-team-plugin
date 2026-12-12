@@ -19,7 +19,7 @@ native "who reports to whom" for addressing and administration.
 Install from GitHub (this package is **not** published to npm):
 
 ```sh
-opencode plugin add github:afolouyou/opencode-team-plugin#v0.2.1
+opencode plugin add github:afolouyou/opencode-team-plugin#v0.2.2
 ```
 
 Or reference it directly in `opencode.json` — as a Git package spec or a local
@@ -28,7 +28,7 @@ path. Pin a tag for reproducible installs; use `#main` to track the branch:
 ```jsonc
 {
   "plugins": [
-    "github:afolouyou/opencode-team-plugin#v0.2.1",
+    "github:afolouyou/opencode-team-plugin#v0.2.2",
     // or: "../libs/opencode-team-plugin"
   ]
 }
@@ -168,7 +168,7 @@ Every action accepts `project` to reach another project's sessions — see
 
 ### `team_configure`
 
-Change a session's model or team level:
+Change a session's model or team level, individually or in bulk:
 
 ```ts
 await tools.team.configure({
@@ -176,20 +176,28 @@ await tools.team.configure({
   model: { providerID: "opencode", id: "…" },
   level: 2,
 })
+
+await tools.team.configure({
+  sessionIDs: ["ses_a", "ses_b", "ses_c"],
+  model: { providerID: "opencode", id: "…" },
+})
 ```
 
+- Provide `sessionID` or `sessionIDs` (both are combined when present).
 - At least one of `model` / `level` is required.
-- `model` is validated against the target's location with the same chat-model
+- `model` is validated against each target's location with the same chat-model
   and variant checks as spawn. It applies to the target's next model call/run,
   not the current one.
 - `level` updates `metadata["team.level"]`, preserving `team.spawn` and other
   metadata keys. A subordinate's new level must be greater than the caller's.
 - Authority is strict: only a strictly higher-authority session (lower level
   number) may configure a subordinate. A session may change its own model, but
-  not its own level. Cross-project targets need `project` and are checked
-  numerically.
-- Returns JSON with `ok`, `changed`, previous/current `model` or `level`, and
-  `running`. Partial failures return `ok: false` with what changed.
+  not its own level. Peer/self level changes are a human action — use `/team`
+  in the TUI.
+- Cross-project targets need `project` and are checked numerically.
+- A single target returns `ok`, `changed`, previous/current `model` or `level`,
+  and `running`. Bulk returns `{ ok, results: [...] }` with one result per
+  target, so partial authority or validation failures are visible.
 - Permission key: `team_configure`.
 
 ## Team hierarchy
@@ -269,16 +277,22 @@ dialog listing the focused session's agent family — itself, its parent, its
 siblings, and its children (oldest first within each group). A root session
 has no parent or siblings by definition, so its other top-level project
 sessions are listed instead (most recently updated first). Each row shows
-status, agent, team level (`L2`, or `L?` when unset), model, queued inbox
-count with pending priorities (`inbox:2 (1 URGENT)`), and the full ID:
+status, team level (`L2`, or `L?` when unset), agent, model, and queued inbox
+count with pending priorities (`inbox:2 (1 URGENT)`). The full ID is available
+through the session actions:
 
 - **status** — `running`, `idle`, or the blocked-but-running distinction:
   `blocked:permission` (stuck on a permission ask) or `blocked:form` (stuck
   on a form), which is the "busy but cannot progress" state.
 - **actions** — selecting a session opens a small menu: open the session,
-  copy the ID, change the model, change the team level, or send it a message.
-  These are human actions: they bypass the agent-side hierarchy checks in
-  `team_configure`. Model/level changes take effect on the next call/run.
+  copy the ID, change the model, change the team level, send it a message, or
+  apply a bulk change. Human actions bypass the agent-side hierarchy checks in
+  `team_configure`; model/level changes take effect on the next call/run. The
+  tree reopens after a successful change so the new level/model is visible
+  immediately.
+- **bulk actions** — from a session, apply one model or one level to its
+  direct reports, all of its descendants, or every session at a chosen level.
+  The result reports the updated and failed counts, with details for failures.
 - **send as the human** — the message uses the frame
   `[human-message | PRIORITY]` (not an agent frame) and offers the same
   `MESSAGE`/`WARNING`/`URGENT` choices. `URGENT` asks for confirmation first

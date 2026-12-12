@@ -21,6 +21,9 @@ import { effectiveLevel } from "./hierarchy.ts"
 // mouse-select, short enough not to linger.
 const TOAST_MS = 10_000
 
+type ModelChoice = { providerID: string; id: string; variant?: string }
+type BulkScope = "down" | "subtree" | "level"
+
 // Copy via the platform clipboard utility; the TUI has no host-clipboard
 // API and the terminal's OSC 52 support varies. Returns false when no
 // utility succeeded — callers still show the text so it can be
@@ -101,9 +104,52 @@ function pendingPriorities(pending: SessionInboxInfo[]): string[] {
   return [...counts].map(([priority, count]) => (count > 1 ? `${priority}×${count}` : priority))
 }
 
-// Change the model of an existing session from the TUI. The client picks up
-// the switch on the next call/run; no model turn is started here.
-async function changeModel(context: Context, session: SessionInfo): Promise<void> {
+// The TUI dialogs pick up the current session store; these helpers keep the
+// bulk scopes honest without needing another server round trip.
+function familySessions(context: Context, session: SessionInfo): SessionInfo[] {
+  return context.data.session
+    .list()
+    .filter((candidate) => candidate.projectID === session.projectID && candidate.time.archived == null)
+}
+
+function directReportSessions(context: Context, session: SessionInfo): SessionInfo[] {
+  const level = effectiveLevel(session)
+  return familySessions(context, session).filter((candidate) => {
+    if (candidate.id === session.id || candidate.parentID !== session.id) return false
+    if (level === undefined) return true
+    const candidateLevel = effectiveLevel(candidate)
+    return candidateLevel === undefined || candidateLevel > level
+  })
+}
+
+function descendantSessions(context: Context, session: SessionInfo): SessionInfo[] {
+  const byParent = new Map<string, SessionInfo[]>()
+  for (const candidate of familySessions(context, session)) {
+    if (!candidate.parentID) continue
+    const group = byParent.get(candidate.parentID) ?? []
+    group.push(candidate)
+    byParent.set(candidate.parentID, group)
+  }
+  const seen = new Set<string>([session.id])
+  const queue = [...(byParent.get(session.id) ?? [])]
+  const out: SessionInfo[] = []
+  while (queue.length > 0) {
+    const candidate = queue.shift()!
+    if (seen.has(candidate.id)) continue
+    seen.add(candidate.id)
+    out.push(candidate)
+    queue.push(...(byParent.get(candidate.id) ?? []))
+  }
+  return out
+}
+
+function levelSessions(context: Context, session: SessionInfo, level: number): SessionInfo[] {
+  return familySessions(context, session).filter(
+    (candidate) => candidate.id !== session.id && effectiveLevel(candidate) === level,
+  )
+}
+
+async function chooseModel(context: Context, session: SessionInfo): Promise<ModelChoice | undefined> {
   const output = await context.client.model
     .list({ location: { directory: session.location.directory }, types: ["chat"] })
     .catch((error: unknown) => {
@@ -112,7 +158,6 @@ async function changeModel(context: Context, session: SessionInfo): Promise<void
     })
   if (!output) return
 
-  type ModelChoice = { providerID: string; id: string; variant?: string }
   const options: Array<{ title: string; value: ModelChoice }> = output.data
     .filter((model) => model.enabled)
     .flatMap((model) => {
@@ -129,37 +174,16 @@ async function changeModel(context: Context, session: SessionInfo): Promise<void
     context.ui.toast.show({ message: "No chat models available", variant: "warning" })
     return
   }
-
-  const model = await context.ui.dialog.select<ModelChoice>({
+  try {
+    context.ui.dialog.set({ size: "xlarge" })
+  } catch {}
+  return context.ui.dialog.select<ModelChoice>({
     title: `Model for ${session.title || session.id}`,
     options,
   })
-  if (!model) return
-  const confirmed = await context.ui.dialog.confirm({
-    title: "Switch model?",
-    message: `${session.title || session.id} → ${model.providerID}/${model.id}${model.variant ? ` · ${model.variant}` : ""}`,
-    label: { confirm: "Switch", cancel: "Cancel" },
-  })
-  if (!confirmed) return
-
-  try {
-    await context.client.session.switchModel({ sessionID: session.id, model })
-    await context.data.session.sync(session.id).catch(() => {})
-    context.ui.toast.show({
-      title: "Model switched",
-      message: `${session.title || session.id} uses ${model.id}${model.variant ? ` · ${model.variant}` : ""} from the next call`,
-      variant: "success",
-    })
-  } catch (error) {
-    context.ui.toast.show({ title: "Model switch failed", message: String(error), variant: "warning" })
-  }
 }
 
-// The human is the root of authority, so this bypasses the agent-side
-// hierarchy checks in team_configure. The written level still drives the
-// agents' own addressing and authority.
-async function changeLevel(context: Context, session: SessionInfo): Promise<void> {
-  const current = effectiveLevel(session)
+async function chooseLevel(context: Context, current: number | undefined): Promise<number | undefined> {
   const input = await context.ui.dialog.prompt({
     title: "Team level",
     description: "0 is the top; higher numbers are more subordinate.",
@@ -174,7 +198,42 @@ async function changeLevel(context: Context, session: SessionInfo): Promise<void
     context.ui.toast.show({ message: "Level must be a non-negative integer", variant: "warning" })
     return
   }
+  return level
+}
 
+// Change the model of an existing session from the TUI. The client picks up
+// the switch on the next call/run; no model turn is started here.
+async function changeModel(context: Context, session: SessionInfo): Promise<boolean> {
+  const model = await chooseModel(context, session)
+  if (!model) return false
+  const confirmed = await context.ui.dialog.confirm({
+    title: "Switch model?",
+    message: `${session.title || session.id} → ${model.providerID}/${model.id}${model.variant ? ` · ${model.variant}` : ""}`,
+    label: { confirm: "Switch", cancel: "Cancel" },
+  })
+  if (!confirmed) return false
+  try {
+    await context.client.session.switchModel({ sessionID: session.id, model })
+    await context.data.session.sync(session.id).catch(() => {})
+    context.ui.toast.show({
+      title: "Model switched",
+      message: `${session.title || session.id} uses ${model.id}${model.variant ? ` · ${model.variant}` : ""} from the next call`,
+      variant: "success",
+    })
+    return true
+  } catch (error) {
+    context.ui.toast.show({ title: "Model switch failed", message: String(error), variant: "warning" })
+    return false
+  }
+}
+
+// The human is the root of authority, so this bypasses the agent-side
+// hierarchy checks in team_configure. The written level still drives the
+// agents' own addressing and authority.
+async function changeLevel(context: Context, session: SessionInfo): Promise<boolean> {
+  const current = effectiveLevel(session)
+  const level = await chooseLevel(context, current)
+  if (level === undefined) return false
   try {
     await context.client.session.update({
       sessionID: session.id,
@@ -183,23 +242,25 @@ async function changeLevel(context: Context, session: SessionInfo): Promise<void
     await context.data.session.sync(session.id).catch(() => {})
     context.ui.toast.show({
       title: "Team level updated",
-      message: `${session.title || session.id} is L${level}`,
+      message: `${session.title || session.id}: ${levelLabel(current)} → L${level}`,
       variant: "success",
     })
+    return true
   } catch (error) {
     context.ui.toast.show({ title: "Level update failed", message: String(error), variant: "warning" })
+    return false
   }
 }
 
 // Send as the human, not as an agent: the frame is [human-message | …], so
 // the receiving model can tell the difference. Priorities use the same
 // queue/steer/interrupt contract as team_send.
-async function sendMessage(context: Context, session: SessionInfo): Promise<void> {
+async function sendMessage(context: Context, session: SessionInfo): Promise<boolean> {
   const text = await context.ui.dialog.prompt({
     title: `Message to ${session.title || session.id}`,
     description: "Sent as the human, not as an agent message.",
   })
-  if (text === undefined || text.trim() === "") return
+  if (text === undefined || text.trim() === "") return false
 
   const priority = await context.ui.dialog.select<Priority>({
     title: "Message priority",
@@ -210,7 +271,7 @@ async function sendMessage(context: Context, session: SessionInfo): Promise<void
       { title: "URGENT", value: "URGENT", description: "Stops the target's run first, then starts a fresh one." },
     ],
   })
-  if (!priority) return
+  if (!priority) return false
 
   const plan = deliveryFor(priority, true)
   if (plan.interrupt) {
@@ -219,7 +280,7 @@ async function sendMessage(context: Context, session: SessionInfo): Promise<void
       message: "URGENT stops the target's active run before delivering this message.",
       label: { confirm: "Stop and send", cancel: "Cancel" },
     })
-    if (!confirmed) return
+    if (!confirmed) return false
   }
 
   try {
@@ -238,29 +299,143 @@ async function sendMessage(context: Context, session: SessionInfo): Promise<void
       message: `${priority} to ${session.title || session.id}`,
       variant: "success",
     })
+    return true
   } catch (error) {
     context.ui.toast.show({ title: "Send failed", message: String(error), variant: "warning" })
+    return false
   }
 }
 
-async function pickAction(context: Context, session: SessionInfo): Promise<void> {
+// Bulk changes are human-initiated and relative to the selected session:
+// its direct reports, its whole subtree, or every session at a chosen level.
+async function bulkChange(context: Context, session: SessionInfo, kind: "model" | "level"): Promise<boolean> {
+  try {
+    context.ui.dialog.set({ size: "xlarge" })
+  } catch {}
+  const scope = await context.ui.dialog.select<BulkScope>({
+    title: `Bulk ${kind} scope`,
+    options: [
+      { title: "Direct reports", value: "down", description: "Direct children below this session." },
+      { title: "All descendants", value: "subtree", description: "Every session below this one." },
+      { title: "Sessions at a level…", value: "level", description: "All sessions in this project at a chosen level." },
+    ],
+  })
+  if (!scope) return false
+
+  let levelFilter: number | undefined
+  if (scope === "level") {
+    levelFilter = await chooseLevel(context, effectiveLevel(session))
+    if (levelFilter === undefined) return false
+  }
+  const targets =
+    scope === "down"
+      ? directReportSessions(context, session)
+      : scope === "subtree"
+        ? descendantSessions(context, session)
+        : levelSessions(context, session, levelFilter!)
+  if (targets.length === 0) {
+    context.ui.toast.show({ message: "No sessions in that scope", variant: "warning" })
+    return false
+  }
+  const scopeLabel =
+    scope === "down" ? "direct reports" : scope === "subtree" ? "descendants" : `sessions at L${levelFilter}`
+
+  if (kind === "model") {
+    const model = await chooseModel(context, session)
+    if (!model) return false
+    const confirmed = await context.ui.dialog.confirm({
+      title: "Apply model to multiple sessions?",
+      message: `${targets.length} ${scopeLabel} → ${model.providerID}/${model.id}${model.variant ? ` · ${model.variant}` : ""}`,
+      label: { confirm: "Apply", cancel: "Cancel" },
+    })
+    if (!confirmed) return false
+    let ok = 0
+    const failures: string[] = []
+    for (const target of targets) {
+      try {
+        await context.client.session.switchModel({ sessionID: target.id, model })
+        await context.data.session.sync(target.id).catch(() => {})
+        ok++
+      } catch (error) {
+        failures.push(`${target.title || target.id}: ${String(error)}`)
+      }
+    }
+    if (failures.length > 0) {
+      await context.ui.dialog.alert({ title: "Some sessions failed", message: failures.join("\n") })
+    }
+    context.ui.toast.show({
+      title: "Bulk model change",
+      message: `${ok} updated${failures.length > 0 ? `, ${failures.length} failed` : ""}`,
+      variant: failures.length > 0 ? "warning" : "success",
+    })
+    return ok > 0
+  }
+
+  const nextLevel = await chooseLevel(context, effectiveLevel(session))
+  if (nextLevel === undefined) return false
+  const confirmed = await context.ui.dialog.confirm({
+    title: "Apply level to multiple sessions?",
+    message: `${targets.length} ${scopeLabel} → L${nextLevel}`,
+    label: { confirm: "Apply", cancel: "Cancel" },
+  })
+  if (!confirmed) return false
+  let ok = 0
+  const failures: string[] = []
+  for (const target of targets) {
+    try {
+      await context.client.session.update({
+        sessionID: target.id,
+        metadata: { ...(target.metadata ?? {}), "team.level": nextLevel },
+      })
+      await context.data.session.sync(target.id).catch(() => {})
+      ok++
+    } catch (error) {
+      failures.push(`${target.title || target.id}: ${String(error)}`)
+    }
+  }
+  if (failures.length > 0) {
+    await context.ui.dialog.alert({ title: "Some sessions failed", message: failures.join("\n") })
+  }
+  context.ui.toast.show({
+    title: "Bulk level change",
+    message: `${ok} updated${failures.length > 0 ? `, ${failures.length} failed` : ""}`,
+    variant: failures.length > 0 ? "warning" : "success",
+  })
+  return ok > 0
+}
+
+async function pickAction(context: Context, session: SessionInfo): Promise<boolean> {
+  try {
+    context.ui.dialog.set({ size: "xlarge" })
+  } catch {}
   const action = await context.ui.dialog.select<string>({
     title: `${session.title || session.id} · ${levelLabel(effectiveLevel(session))}`,
     placeholder: "Choose an action",
     options: [
-      { title: "Open session", value: "open", description: "Switch the TUI to this session." },
-      { title: "Copy session ID", value: "copy", description: "Copy the ses_… ID." },
-      { title: "Change model", value: "model", description: "Choose a chat model for this session." },
-      { title: "Change team level", value: "level", description: "Human override; 0 is the top." },
-      { title: "Send message", value: "send", description: "Send as the human with a message priority." },
+      { title: "Open session", value: "open", category: "this session", description: "Switch the TUI to this session." },
+      { title: "Copy session ID", value: "copy", category: "this session", description: "Copy the ses_… ID." },
+      { title: "Change model", value: "model", category: "this session", description: "Choose a chat model for this session." },
+      { title: "Change team level", value: "level", category: "this session", description: "Human override; 0 is the top." },
+      { title: "Send message", value: "send", category: "this session", description: "Send as the human with a message priority." },
+      { title: "Bulk change model…", value: "bulk-model", category: "bulk", description: "Apply one model to reports, descendants, or a level." },
+      { title: "Bulk change level…", value: "bulk-level", category: "bulk", description: "Apply one level to reports, descendants, or a level." },
     ],
   })
-  if (!action) return
-  if (action === "open") context.ui.router.navigate({ type: "session", sessionID: session.id })
-  else if (action === "copy") copySessionId(context, session.id)
-  else if (action === "model") await changeModel(context, session)
-  else if (action === "level") await changeLevel(context, session)
-  else if (action === "send") await sendMessage(context, session)
+  if (!action) return false
+  if (action === "open") {
+    context.ui.router.navigate({ type: "session", sessionID: session.id })
+    return false
+  }
+  if (action === "copy") {
+    copySessionId(context, session.id)
+    return false
+  }
+  if (action === "model") return changeModel(context, session)
+  if (action === "level") return changeLevel(context, session)
+  if (action === "send") return sendMessage(context, session)
+  if (action === "bulk-model") return bulkChange(context, session, "model")
+  if (action === "bulk-level") return bulkChange(context, session, "level")
+  return false
 }
 
 // /session-id — copy the focused session's ID to the clipboard and show it.
@@ -348,15 +523,16 @@ function sessionStatus(context: Context, sessionID: string): string {
 
 // /list-agents — the focused session's agent family: itself, its parent, its
 // siblings, and its children, each with status, agent, level, model, queued
-// inbox count/priorities, and full ID. A root session (no parent) has no
-// siblings by definition, so its other top-level project sessions are listed
-// instead. Selecting a row opens a small action menu (open, copy, model,
-// level, send).
+// inbox count/priorities, and the session ID in the action menu. A root
+// session (no parent) has no siblings by definition, so its other top-level
+// project sessions are listed instead. Selecting a row opens a small action
+// menu; successful changes return to the tree so the result is visible
+// immediately.
 function treeCommand(context: Context): KeymapCommand {
   return {
     id: "team.tree",
     title: "Show agent tree",
-    description: "Parent, siblings, and children of the focused session with status and level",
+    description: "Parent, siblings, and children of the focused session with status, level, and actions",
     group: "Team",
     bind: false,
     palette: true,
@@ -369,86 +545,104 @@ function treeCommand(context: Context): KeymapCommand {
         context.ui.toast.show({ message: "No session is open", variant: "warning" })
         return
       }
-
+      const sessionID = route.sessionID
       const sessions = context.data.session
-      const self = sessions.get(route.sessionID)
-      if (!self) {
-        context.ui.toast.show({ message: "Session not found", variant: "warning" })
-        return
-      }
-      // Tree order: self, parent, siblings, children. Deterministic order
-      // within a group: oldest first.
-      const byCreated = (a: SessionInfo, b: SessionInfo) => a.time.created - b.time.created
-      // The store lists every project's sessions; scope the tree to the
-      // focused session's project. Family rows are in it by construction;
-      // the "other sessions" fallback must be filtered explicitly.
-      const all = sessions.list().filter((s) => s.projectID === self.projectID)
-      const siblings = self?.parentID
-        ? all.filter((s) => s.parentID === self.parentID && s.id !== self.id).sort(byCreated)
-        : []
-      const children = all.filter((s) => s.parentID === route.sessionID).sort(byCreated)
-      const parent = self?.parentID ? sessions.get(self.parentID) : undefined
-      // A root session has no parent or siblings by definition; show the
-      // project's other top-level sessions instead so the tree is not empty.
-      // Most recently updated first — these are "what else is around", not a
-      // family ordering.
-      const others = self?.parentID
-        ? []
-        : all
-            .filter((s) => !s.parentID && s.id !== route.sessionID && s.time.archived == null)
-            .sort((a, b) => b.time.updated - a.time.updated)
 
-      const rows = [
-        ...(self ? [{ session: self, category: "this session" }] : []),
-        ...(parent ? [{ session: parent, category: parent.parentID ? "up" : "top" }] : []),
-        ...siblings.map((session) => ({ session, category: "peers" })),
-        ...children.map((session) => ({ session, category: "reports" })),
-        ...others.map((session) => ({ session, category: "other roots" })),
-      ]
-      // Blocked-state data is event-synced, but refresh it for the handful of
-      // sessions about to be shown; a stale "running" would hide a stuck ask.
-      // Both sources sessionStatus() consults are refreshed.
-      await Promise.all(
-        rows.flatMap(({ session }) => [
-          sessions.permission.sync(session.id).catch(() => {}),
-          sessions.form.sync(session.id).catch(() => {}),
-        ]),
-      )
+      const showTree = async (): Promise<SessionInfo | undefined> => {
+        const self = sessions.get(sessionID)
+        if (!self) {
+          context.ui.toast.show({ message: "Session not found", variant: "warning" })
+          return
+        }
+        // Tree order: self, parent, siblings, children. Deterministic order
+        // within a group: oldest first.
+        const byCreated = (a: SessionInfo, b: SessionInfo) => a.time.created - b.time.created
+        // The store lists every project's sessions; scope the tree to the
+        // focused session's project. Family rows are in it by construction;
+        // the "other sessions" fallback must be filtered explicitly.
+        const all = sessions.list().filter((s) => s.projectID === self.projectID)
+        const siblings = self.parentID
+          ? all.filter((s) => s.parentID === self.parentID && s.id !== self.id).sort(byCreated)
+          : []
+        const children = all.filter((s) => s.parentID === sessionID).sort(byCreated)
+        const parent = self.parentID ? sessions.get(self.parentID) : undefined
+        // A root session has no parent or siblings by definition; show the
+        // project's other top-level sessions instead so the tree is not empty.
+        // Most recently updated first — these are "what else is around", not a
+        // family ordering.
+        const others = self.parentID
+          ? []
+          : all
+              .filter((s) => !s.parentID && s.id !== sessionID && s.time.archived == null)
+              .sort((a, b) => b.time.updated - a.time.updated)
 
-      if (rows.length === 0) {
-        context.ui.toast.show({ message: "No sessions found", variant: "warning" })
-        return
+        const rows = [
+          ...(self ? [{ session: self, category: "you" }] : []),
+          ...(parent ? [{ session: parent, category: parent.parentID ? "up" : "top" }] : []),
+          ...siblings.map((session) => ({ session, category: "peers" })),
+          ...children.map((session) => ({ session, category: "down" })),
+          ...others.map((session) => ({ session, category: "others" })),
+        ]
+        // Blocked-state data is event-synced, but refresh it for the handful of
+        // sessions about to be shown; a stale "running" would hide a stuck ask.
+        // Both sources sessionStatus() consults are refreshed.
+        await Promise.all(
+          rows.flatMap(({ session }) => [
+            sessions.permission.sync(session.id).catch(() => {}),
+            sessions.form.sync(session.id).catch(() => {}),
+          ]),
+        )
+
+        if (rows.length === 0) {
+          context.ui.toast.show({ message: "No sessions found", variant: "warning" })
+          return
+        }
+        const pending = context.ui.dialog.select<string>({
+          title: "Team tree — L0 top",
+          placeholder: "L0 = top · higher = more subordinate",
+          options: rows.map(({ session, category }) => {
+            const pending = sessions.pending.list(session.id)
+            const priorities = pendingPriorities(pending)
+            const facts = [
+              sessionStatus(context, session.id),
+              levelLabel(effectiveLevel(session)),
+              session.agent,
+              modelLabel(session),
+              pending.length > 0 ? `inbox:${pending.length}${priorities.length ? ` (${priorities.join(", ")})` : ""}` : null,
+            ].filter((fact) => fact != null)
+            return {
+              title: session.title || session.id,
+              value: session.id,
+              category,
+              // Two lines per entry: the leading break drops the metadata
+              // under the title instead of cramming everything on one line.
+              description: `\n${facts.join(" · ")}`,
+            }
+          }),
+        })
+        // `set` targets the active dialog; applying it after the select starts
+        // enlarges the tree when the host supports presentation overrides.
+        try {
+          context.ui.dialog.set({ size: "xlarge" })
+        } catch {}
+        const pick = await pending
+        if (!pick) return
+        const picked = sessions.get(pick)
+        if (!picked) {
+          context.ui.toast.show({ message: "Session not found", variant: "warning" })
+          return
+        }
+        return picked
       }
-      const pick = await context.ui.dialog.select<string>({
-        title: "Agent tree — L0 is the top; higher is more subordinate",
-        options: rows.map(({ session, category }) => {
-          const pending = sessions.pending.list(session.id)
-          const priorities = pendingPriorities(pending)
-          const facts = [
-            sessionStatus(context, session.id),
-            session.agent,
-            levelLabel(effectiveLevel(session)),
-            modelLabel(session),
-            pending.length > 0 ? `inbox:${pending.length}${priorities.length ? ` (${priorities.join(", ")})` : ""}` : null,
-          ].filter((fact) => fact != null)
-          return {
-            title: session.title || session.id,
-            value: session.id,
-            category,
-            // Two lines per entry: the leading break drops the metadata
-            // under the title instead of cramming everything on one line.
-            description: `\n${facts.join(" · ")}`,
-            footer: session.id,
-          }
-        }),
-      })
-      if (!pick) return
-      const picked = sessions.get(pick)
-      if (!picked) {
-        context.ui.toast.show({ message: "Session not found", variant: "warning" })
-        return
+
+      // Re-open the tree after mutations so level/model/inbox changes are
+      // visible instead of looking like no-op actions.
+      for (;;) {
+        const picked = await showTree()
+        if (!picked) return
+        const changed = await pickAction(context, picked)
+        if (!changed) return
       }
-      await pickAction(context, picked)
     },
   }
 }

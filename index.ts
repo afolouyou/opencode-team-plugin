@@ -777,6 +777,7 @@ export default Plugin.define({
         name: "configure",
         description:
           "Change a session's model or team level. " +
+          "Use sessionIDs to apply the same change to several sessions; the result reports each target. " +
           "Model changes apply to the target's next model call/run. " +
           "Only a strictly higher-authority session (lower level number) may configure a subordinate; " +
           "you may change your own model, but not your own level. " +
@@ -784,7 +785,12 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            sessionID: { type: "string", description: "Target session ID." },
+            sessionID: { type: "string", description: "Single target session ID. Use sessionIDs for bulk." },
+            sessionIDs: {
+              type: "array",
+              items: { type: "string" },
+              description: "Bulk target session IDs. Combined with sessionID when both are present.",
+            },
             model: {
               type: "object",
               properties: {
@@ -794,7 +800,7 @@ export default Plugin.define({
               },
               required: ["providerID", "id"],
               additionalProperties: false,
-              description: "New model, validated against the target's location.",
+              description: "New model, validated against each target's location.",
             },
             level: {
               type: "integer",
@@ -806,17 +812,20 @@ export default Plugin.define({
               description: "The target's project, if it is in another project.",
             },
           },
-          required: ["sessionID"],
+          required: [],
           additionalProperties: false,
         },
         options: { namespace: "team", permission: "team_configure", codemode: true },
         execute: async (raw, context) => {
           const input = raw as {
-            sessionID: string
+            sessionID?: string
+            sessionIDs?: string[]
             model?: { providerID: string; id: string; variant?: string }
             level?: number
             project?: string
           }
+          const ids = [...new Set([...(input.sessionIDs ?? []), ...(input.sessionID ? [input.sessionID] : [])])]
+          if (ids.length === 0) throw new Error("team configure: provide sessionID or sessionIDs")
           if (input.model === undefined && input.level === undefined) {
             throw new Error("team configure: provide model and/or level")
           }
@@ -825,58 +834,87 @@ export default Plugin.define({
           }
 
           const caller = await ctx.session.get({ sessionID: context.sessionID })
-          let target: SessionInfo
-          try {
-            target = await ctx.session.get({ sessionID: input.sessionID })
-          } catch {
-            throw new Error(`team configure: no such session "${input.sessionID}"`)
-          }
-          await checkProjectScope(caller, "team configure", "to configure across projects", target, input.project)
-
-          const self = target.id === caller.id
-          if (!self) {
-            const verdict = await mayConfigure(ctx.session, caller, target)
-            if (!verdict.allowed) throw new Error(`team configure: ${verdict.reason}`)
-          }
-          if (input.level !== undefined) {
-            if (self) throw new Error("team configure: cannot change your own team level")
-            const levelError = levelAssignmentError(caller, input.level)
-            if (levelError) throw new Error(`team configure: ${levelError}`)
-          }
-
           const client = await api()
-          const changed: string[] = []
-          const result: Record<string, unknown> = { ok: true, sessionID: target.id }
-          try {
-            if (input.model !== undefined) {
-              await validateModelForLocation(client, target.location, input.model, "team configure")
-              await ctx.session.switchModel({ sessionID: target.id, model: input.model })
-              result.model = { previous: target.model ?? null, current: input.model }
-              changed.push("model")
+
+          // Authority, scope, and model validation are per target. A single
+          // target keeps the throwing behavior (refusals are discovery); a
+          // bulk call collects each outcome instead.
+          const configureTarget = async (targetID: string): Promise<Record<string, unknown>> => {
+            let target: SessionInfo
+            try {
+              target = await ctx.session.get({ sessionID: targetID })
+            } catch {
+              throw new Error(`team configure: no such session "${targetID}"`)
+            }
+            await checkProjectScope(caller, "team configure", "to configure across projects", target, input.project)
+
+            const self = target.id === caller.id
+            if (!self) {
+              const verdict = await mayConfigure(ctx.session, caller, target)
+              if (!verdict.allowed) {
+                throw new Error(`team configure: ${verdict.reason}; use /team in the TUI for peer or self changes`)
+              }
             }
             if (input.level !== undefined) {
-              // Metadata is replaced by the update, so merge the existing
-              // keys (notably team.spawn) before adding the new level.
-              await ctx.session.update({
-                sessionID: target.id,
-                metadata: { ...(target.metadata ?? {}), "team.level": input.level },
-              })
-              result.level = { previous: effectiveLevel(target) ?? null, current: input.level }
-              changed.push("level")
-              levelCache.delete(target.id)
+              if (self) {
+                throw new Error("team configure: cannot change your own team level; use /team in the TUI for self changes")
+              }
+              const levelError = levelAssignmentError(caller, input.level)
+              if (levelError) {
+                throw new Error(`team configure: ${levelError}; use /team in the TUI for self or peer changes`)
+              }
             }
-            const running = await client.session.active().catch(() => ({}))
-            result.running = target.id in running
-            result.changed = changed
-            return { content: JSON.stringify(result) }
-          } catch (error) {
-            result.ok = false
-            result.changed = changed
-            result.error = error instanceof Error ? error.message : String(error)
-            const running = await client.session.active().catch(() => ({}))
-            result.running = target.id in running
-            return { content: JSON.stringify(result) }
+
+            const changed: string[] = []
+            const result: Record<string, unknown> = { ok: true, sessionID: target.id }
+            try {
+              if (input.model !== undefined) {
+                await validateModelForLocation(client, target.location, input.model, "team configure")
+                await ctx.session.switchModel({ sessionID: target.id, model: input.model })
+                result.model = { previous: target.model ?? null, current: input.model }
+                changed.push("model")
+              }
+              if (input.level !== undefined) {
+                // Metadata is replaced by the update, so merge the existing
+                // keys (notably team.spawn) before adding the new level.
+                await ctx.session.update({
+                  sessionID: target.id,
+                  metadata: { ...(target.metadata ?? {}), "team.level": input.level },
+                })
+                result.level = { previous: effectiveLevel(target) ?? null, current: input.level }
+                changed.push("level")
+                levelCache.delete(target.id)
+              }
+              const running = await client.session.active().catch(() => ({}))
+              result.running = target.id in running
+              result.changed = changed
+              return result
+            } catch (error) {
+              result.ok = false
+              result.changed = changed
+              result.error = error instanceof Error ? error.message : String(error)
+              const running = await client.session.active().catch(() => ({}))
+              result.running = target.id in running
+              return result
+            }
           }
+
+          if (ids.length === 1) return { content: JSON.stringify(await configureTarget(ids[0])) }
+
+          const results: Array<Record<string, unknown>> = []
+          for (const id of ids) {
+            try {
+              results.push(await configureTarget(id))
+            } catch (error) {
+              results.push({
+                ok: false,
+                sessionID: id,
+                changed: [],
+                error: error instanceof Error ? error.message : String(error),
+              })
+            }
+          }
+          return { content: JSON.stringify({ ok: results.every((result) => result.ok === true), results }) }
         },
       })
     })

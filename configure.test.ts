@@ -50,6 +50,7 @@ function sessions() {
     ses_worker: projectSession("ses_worker", "ses_sup", 2, {
       metadata: { "team.spawn": { creatorSessionID: "ses_sup", kind: "child" } },
     }),
+    ses_worker2: projectSession("ses_worker2", "ses_sup", 2),
     ses_remote: {
       id: "ses_remote",
       title: "remote",
@@ -176,12 +177,48 @@ test("cross-project configuration requires the project opt-in and a lower-level 
   assert.deepEqual(calls.switchModel, [{ sessionID: "ses_remote", model: { providerID: "provider", id: "model" } }])
 })
 
+test("bulk sessionIDs applies the same change to every target", async () => {
+  const all = sessions()
+  const { configure, calls } = await fixture(all)
+  const model = { providerID: "provider", id: "model" }
+  const out = JSON.parse(
+    (await configure.execute(
+      { sessionIDs: ["ses_worker", "ses_worker2"], model, level: 3 },
+      { sessionID: "ses_sup" },
+    )).content,
+  )
+  assert.equal(out.ok, true)
+  assert.equal(out.results.length, 2)
+  assert.deepEqual(out.results.map((result: any) => result.sessionID).sort(), ["ses_worker", "ses_worker2"])
+  assert.equal(calls.switchModel.length, 2)
+  assert.equal(calls.update.length, 2)
+})
+
+test("bulk sessionIDs reports partial authority failures", async () => {
+  const all = sessions()
+  const { configure, calls } = await fixture(all)
+  const out = JSON.parse(
+    (await configure.execute(
+      { sessionIDs: ["ses_worker", "ses_mgr"], model: { providerID: "provider", id: "model" } },
+      { sessionID: "ses_sup" },
+    )).content,
+  )
+  assert.equal(out.ok, false)
+  const worker = out.results.find((result: any) => result.sessionID === "ses_worker")
+  const manager = out.results.find((result: any) => result.sessionID === "ses_mgr")
+  assert.equal(worker.ok, true)
+  assert.equal(manager.ok, false)
+  assert.match(manager.error, /not below your level/)
+  assert.equal(calls.switchModel.length, 1)
+})
+
 test("configure registration exposes its own permission and level schema", async () => {
   const { configure } = await fixture(sessions())
   assert.deepEqual(configure.options, { namespace: "team", permission: "team_configure", codemode: true })
   assert.equal(configure.input.properties.level.minimum, 0)
   assert.deepEqual(configure.input.properties.model.required, ["providerID", "id"])
-  assert.deepEqual(configure.input.required, ["sessionID"])
+  assert.deepEqual(configure.input.required, [])
+  assert.equal(configure.input.properties.sessionIDs.type, "array")
 })
 
 test("the context hook injects the priority contract and the caller's level", async () => {
