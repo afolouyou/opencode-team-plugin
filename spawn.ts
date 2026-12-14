@@ -109,6 +109,14 @@ export async function spawnSession(client: OpenCodeClient, sessionID: string, ag
   // Roots stay laterally at the caller's level; children go one step below.
   // An explicit level always wins, so operators can build any shape.
   const level = input.level ?? (input.kind === "child" ? callerLevel + 1 : callerLevel)
+  // The only hard hierarchy rule at spawn: a session cannot create above
+  // itself. Equal level (a lateral root/peer) and higher numbers (reports)
+  // are allowed.
+  if (level < callerLevel) {
+    throw new Error(
+      `team spawn: level ${level} is above your level ${callerLevel}; you can create sessions only at your level or below (level >= ${callerLevel})`,
+    )
+  }
   const callerAgent = await client.agent.get({ agentID: agent, location: self.location })
   const callerRules = [...callerAgent.data.permissions, ...(self.permissions ?? [])]
   await validateSpawnInputs(client, self.location, input)

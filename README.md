@@ -19,7 +19,7 @@ native "who reports to whom" for addressing and administration.
 Install from GitHub (this package is **not** published to npm):
 
 ```sh
-opencode plugin add github:afolouyou/opencode-team-plugin#v0.3.0
+opencode plugin add github:afolouyou/opencode-team-plugin#v0.4.0
 ```
 
 Or reference it directly in `opencode.json` — as a Git package spec or a local
@@ -28,7 +28,7 @@ path. Pin a tag for reproducible installs; use `#main` to track the branch:
 ```jsonc
 {
   "plugins": [
-    "github:afolouyou/opencode-team-plugin#v0.3.0",
+    "github:afolouyou/opencode-team-plugin#v0.4.0",
     // or: "../libs/opencode-team-plugin"
   ]
 }
@@ -98,7 +98,8 @@ Sending to your own session is refused.
 Create a persistent, independent top-level session by default. This makes it
 available in the normal session list; it does **not** switch the UI or open a
 terminal. Use `kind: "child"` to attach a fresh child to the calling session.
-This complements, rather than replaces, built-in `subagent`.
+For independent parts of a complex task, call it several times. This
+complements, rather than replaces, built-in `subagent`.
 
 ```ts
 await tools.team.spawn({ title: "Review deployment", text: "Review the deployment plan." })
@@ -114,7 +115,8 @@ await tools.team.spawn({ title: "Supervisor", kind: "child", level: 1 })
   agent-message protocol as `team_send`. No transcript is copied or forked.
 - `level` is the numeric team level: `0` is the top, higher numbers are more
   subordinate. Roots default to the caller's level (`0` when unset), children
-  to caller + 1; an explicit value always wins. Stored as
+  to caller + 1; an explicit value must be **greater than or equal to** the
+  caller's level — a session cannot create above itself. Stored as
   `metadata["team.level"]`.
 - Without `worktree`, use the caller's actual directory. With `worktree: { name? }`,
   create through OpenCode's configured strategy, from the caller's checkout
@@ -216,6 +218,20 @@ there is no upper bound). Levels are session data, not host permissions.
   not need to discover IDs before reporting or delegating.
 - `team_query list` and `/list-agents` show the level (`L2`, `L?` when unset).
 
+### Delegation
+
+For complex or parallel work, split the task instead of serializing it:
+
+- **Spawn** several children with `team_spawn` for independent parts. Each
+  child starts with fresh context, so put its full task in `text`.
+- **Ask an existing agent** for help with `team_send`: `up` reaches your
+  immediate superior, `peers` same-level sessions, and `down` your direct
+  reports. Prefer reusing an idle agent over spawning a duplicate.
+
+The one hard rule at spawn time: a session can create only at its own level or
+below (higher numbers). A level-1 supervisor can create level 1 or 2, but not
+level 0. `team_configure` remains stricter for changes to existing sessions.
+
 Family broadcasts (`siblings`, `children`, `down`, `peers`) are read as one
 page of up to 100 sessions. Larger teams should be split or addressed by
 session ID.
@@ -241,8 +257,9 @@ as a coordinating peer: honor its requests at natural boundaries and reply
 with `team_send` addressed to the sender's session ID (also carried in
 metadata as `from`).
 
-The hook also injects the session's team level and the `up`/`down`/`peers`
-verbs. Initial tasks admitted by `team_spawn` keep the legacy frame
+The hook also injects the session's team level, the `up`/`down`/`peers`
+verbs, and a short delegation guideline (spawn independent children or ask an
+existing agent for help). Initial tasks admitted by `team_spawn` keep the legacy frame
 `[agent-message from ses_…]` with no priority; the hook treats it as a normal
 peer message.
 

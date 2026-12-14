@@ -102,6 +102,20 @@ test("levels default from the caller and explicit levels win", async () => {
   assert.equal(f.state().created!.metadata?.["team.level"], 7)
 })
 
+test("a session cannot spawn above its own level", async () => {
+  const f = fixture()
+  f.self.metadata = { "team.level": 2 }
+
+  const equal = await spawnSession(f.client, f.self.id, "build", { title: "Peer", level: 2 })
+  assert.equal(equal.level, 2)
+
+  await assert.rejects(
+    spawnSession(f.client, f.self.id, "build", { title: "Boss", level: 1 }),
+    /level 1 is above your level 2/,
+  )
+  assert.equal(f.state().created!.title, "Peer")
+})
+
 test("child in new worktree moves before synthetic admission and keeps chosen agent/model", async () => {
   const f = fixture()
   const model = { providerID: "provider", id: "model", variant: "variant" }

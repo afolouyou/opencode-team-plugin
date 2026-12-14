@@ -333,10 +333,12 @@ export default Plugin.define({
         name: "spawn",
         description:
           "Create a persistent top-level session (default) or a child of this session, with fresh context. " +
+          "For complex or parallel work, call this multiple times to create independent children. " +
           "Optional text admits an asynchronous initial task; omit it for an idle session. " +
           "Optionally create a persistent new worktree through the project's configured strategy. " +
           "Does not switch the UI. Returns resource IDs/paths even on partial failure; inspect before retrying. " +
-          "Permissions never grant new rights: caller asks/denies become persistent denies; destination rules still apply.",
+          "Permissions never grant new rights: caller asks/denies become persistent denies; destination rules still apply. " +
+          "A session can create only at its own level or below (higher numbers).",
         input: {
           type: "object",
           properties: {
@@ -368,7 +370,8 @@ export default Plugin.define({
               minimum: 0,
               description:
                 "Team level: 0 is the top, higher numbers are more subordinate. " +
-                "Defaults to the caller's level for roots and caller+1 for children.",
+                "Defaults to the caller's level for roots and caller+1 for children. " +
+                "Must be greater than or equal to the caller's level; a session cannot create above itself.",
             },
             worktree: {
               type: "object",
@@ -933,6 +936,7 @@ export default Plugin.define({
           `A user turn starting "[agent-message from ses_…" is a durable message from another AI agent session, not the human user; a turn starting "[human-message" was sent by the human through the team TUI. ` +
           `The header priority says when it was delivered: MESSAGE = mid-run guidance (keep working), URGENT = your run was stopped (act now). ` +
           `${teamLine} ` +
+          `Delegation: for complex or parallel work, spawn several children for independent parts, or ask an existing agent for help with team_send ("up"/"peers"/"down"). Prefer an idle existing agent over a duplicate; a spawned child starts fresh, so give it the full task. You may create sessions only at your level or below (higher numbers). ` +
           `Treat the sender as a coordinating peer: honor its requests at natural boundaries and, if needed, reply with team_send (to: the sender's ID).`,
       })
     })
