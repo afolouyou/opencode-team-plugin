@@ -1,7 +1,7 @@
 import { isAbsolute, relative, resolve } from "node:path"
 import type { AgentInfo, ModelInfo, OpenCodeClient, PermissionRule, SessionInfo, WorktreeInfo } from "@opencode/client"
 import { agentMessage } from "./agent-message.ts"
-import { effectiveLevel } from "./hierarchy.ts"
+import { resolveLevel } from "./hierarchy.ts"
 
 export interface SpawnInput {
   title: string
@@ -105,7 +105,7 @@ export async function spawnSession(client: OpenCodeClient, sessionID: string, ag
     throw new Error("team spawn: level must be a non-negative integer")
   }
   const self = await client.session.get({ sessionID })
-  const callerLevel = effectiveLevel(self) ?? 0
+  const callerLevel = (await resolveLevel(client.session, self)) ?? 0
   // Roots stay laterally at the caller's level; children go one step below.
   // An explicit level always wins, so operators can build any shape.
   const level = input.level ?? (input.kind === "child" ? callerLevel + 1 : callerLevel)

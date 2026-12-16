@@ -19,7 +19,7 @@ native "who reports to whom" for addressing and administration.
 Install from GitHub (this package is **not** published to npm):
 
 ```sh
-opencode plugin add github:afolouyou/opencode-team-plugin#v0.4.0
+opencode plugin add github:afolouyou/opencode-team-plugin#v0.5.0
 ```
 
 Or reference it directly in `opencode.json` — as a Git package spec or a local
@@ -28,7 +28,7 @@ path. Pin a tag for reproducible installs; use `#main` to track the branch:
 ```jsonc
 {
   "plugins": [
-    "github:afolouyou/opencode-team-plugin#v0.4.0",
+    "github:afolouyou/opencode-team-plugin#v0.5.0",
     // or: "../libs/opencode-team-plugin"
   ]
 }
@@ -209,14 +209,21 @@ there is no upper bound). Levels are session data, not host permissions.
 
 - `team_spawn` sets a level by default: roots inherit the caller's level,
   children get caller + 1. An explicit `level` wins.
-- A root with no explicit level is treated as level 0 — the top of its own
-  team — so the human's main session can administer spawned reports without a
-  setup step. `/team-init` writes the explicit `0` when you want it stable.
-- `team_send` resolves `up`, `down`, and `peers` against the session tree. A
-  session without a level keeps the legacy parent/children fallback.
-- The context hook tells every agent its level and the three verbs, so it does
-  not need to discover IDs before reporting or delegating.
-- `team_query list` and `/list-agents` show the level (`L2`, `L?` when unset).
+- A session with no explicit `team.level` inherits from its nearest ancestor
+  with one (+1 per step down); a root without a level is 0. Explicit metadata
+  always wins, so existing sessions need no migration. `/team-init` writes an
+  explicit `0` when you want it stable.
+- `team_send` resolves `up`, `down`, and `peers` against resolved levels,
+  including inherited ones. A session whose parent chain cannot be resolved
+  (missing parent or cycle) keeps the legacy parent/children fallback.
+- The context hook tells every agent its resolved level and the three verbs,
+  so it does not need to discover IDs before reporting or delegating.
+- `team_query list` and `/list-agents` show the resolved level (`L2`);
+  `L?` only appears when the parent chain cannot be resolved.
+
+Resolved levels are computed on read, so `team_send`, `team_configure`, and
+bulk `Sessions at a level` see inherited levels immediately — including old
+sessions that never had `team.level` metadata.
 
 ### Delegation
 

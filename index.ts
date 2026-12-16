@@ -35,11 +35,11 @@ import { Service } from "@opencode/client/service"
 import { agentMessage, DEFAULT_PRIORITY, deliveryFor, PRIORITIES, type Priority } from "./agent-message.ts"
 import {
   directReports,
-  effectiveLevel,
   levelAssignmentError,
   mayConfigure,
   nearestSuperior,
   peers,
+  resolveLevel,
 } from "./hierarchy.ts"
 import { spawnSession, validateModelForLocation, type SpawnInput } from "./spawn.ts"
 
@@ -318,7 +318,7 @@ export default Plugin.define({
       const cached = levelCache.get(sessionID)
       if (cached && Date.now() - cached.at < LEVEL_TTL_MS) return cached.level
       const session = await ctx.session.get({ sessionID })
-      const level = effectiveLevel(session)
+      const level = await resolveLevel(ctx.session, session)
       levelCache.set(sessionID, { level, at: Date.now() })
       return level
     }
@@ -657,17 +657,20 @@ export default Plugin.define({
             })
             const running = await client.session.active()
             const blocked = await blockedMap(client)
-            const rows = data.map((session) => ({
-              id: session.id,
-              title: session.title,
-              directory: session.location.directory,
-              parent: session.parentID ?? null,
-              agent: session.agent,
-              level: effectiveLevel(session) ?? null,
-              running: session.id in running,
-              blocked: blocked.get(session.id) ?? null,
-              updated: session.time.updated,
-            }))
+            const listLevels = new Map<string, number | undefined>()
+            const rows = await Promise.all(
+              data.map(async (session) => ({
+                id: session.id,
+                title: session.title,
+                directory: session.location.directory,
+                parent: session.parentID ?? null,
+                agent: session.agent,
+                level: (await resolveLevel(ctx.session, session, listLevels)) ?? null,
+                running: session.id in running,
+                blocked: blocked.get(session.id) ?? null,
+                updated: session.time.updated,
+              })),
+            )
             return { content: JSON.stringify(rows) }
           }
 
@@ -742,7 +745,7 @@ export default Plugin.define({
                 id: target.id,
                 title: target.title,
                 agent: target.agent,
-                level: effectiveLevel(target) ?? null,
+                level: (await resolveLevel(ctx.session, target)) ?? null,
                 running: input.sessionID in running,
                 blocked: blocked.get(target.id) ?? null,
               }),
@@ -753,15 +756,18 @@ export default Plugin.define({
             limit: 100,
           })
           const [running, blocked] = await Promise.all([client.session.active(), blockedMap(client)])
-          const rows = data
-            .filter((session) => session.id in running)
-            .map((session) => ({
-              id: session.id,
-              title: session.title,
-              agent: session.agent,
-              level: effectiveLevel(session) ?? null,
-              blocked: blocked.get(session.id) ?? null,
-            }))
+          const listLevels = new Map<string, number | undefined>()
+          const rows = await Promise.all(
+            data
+              .filter((session) => session.id in running)
+              .map(async (session) => ({
+                id: session.id,
+                title: session.title,
+                agent: session.agent,
+                level: (await resolveLevel(ctx.session, session, listLevels)) ?? null,
+                blocked: blocked.get(session.id) ?? null,
+              })),
+          )
           return { content: JSON.stringify(rows) }
         },
       })
@@ -829,6 +835,9 @@ export default Plugin.define({
 
           const caller = await ctx.session.get({ sessionID: context.sessionID })
           const client = await api()
+          const configureLevels = new Map<string, number | undefined>()
+          const callerLevel =
+            input.level !== undefined ? await resolveLevel(ctx.session, caller, configureLevels) : undefined
 
           // Authority, scope, and model validation are per target. A single
           // target keeps the throwing behavior (refusals are discovery); a
@@ -844,7 +853,7 @@ export default Plugin.define({
 
             const self = target.id === caller.id
             if (!self) {
-              const verdict = await mayConfigure(ctx.session, caller, target)
+              const verdict = await mayConfigure(ctx.session, caller, target, configureLevels)
               if (!verdict.allowed) {
                 throw new Error(`team configure: ${verdict.reason}; use /team in the TUI for peer or self changes`)
               }
@@ -853,12 +862,14 @@ export default Plugin.define({
               if (self) {
                 throw new Error("team configure: cannot change your own team level; use /team in the TUI for self changes")
               }
-              const levelError = levelAssignmentError(caller, input.level)
+              const levelError = levelAssignmentError(callerLevel, input.level)
               if (levelError) {
                 throw new Error(`team configure: ${levelError}; use /team in the TUI for self or peer changes`)
               }
             }
 
+            const previousLevel =
+              input.level !== undefined ? await resolveLevel(ctx.session, target, configureLevels) : undefined
             const changed: string[] = []
             const result: Record<string, unknown> = { ok: true, sessionID: target.id }
             try {
@@ -875,7 +886,7 @@ export default Plugin.define({
                   sessionID: target.id,
                   metadata: { ...(target.metadata ?? {}), "team.level": input.level },
                 })
-                result.level = { previous: effectiveLevel(target) ?? null, current: input.level }
+                result.level = { previous: previousLevel ?? null, current: input.level }
                 changed.push("level")
                 levelCache.delete(target.id)
               }

@@ -85,6 +85,12 @@ function levelLabel(level: number | undefined): string {
   return level === undefined ? "L?" : `L${level}`
 }
 
+// The TUI store has every known session, so inheritance resolves
+// synchronously by walking parents in memory.
+function levelOf(context: Context, session: SessionInfo): number | undefined {
+  return effectiveLevel(session, (sessionID) => context.data.session.get(sessionID))
+}
+
 function modelLabel(session: SessionInfo): string | undefined {
   const model = session.model
   if (!model) return undefined
@@ -113,11 +119,11 @@ function familySessions(context: Context, session: SessionInfo): SessionInfo[] {
 }
 
 function directReportSessions(context: Context, session: SessionInfo): SessionInfo[] {
-  const level = effectiveLevel(session)
+  const level = levelOf(context, session)
   return familySessions(context, session).filter((candidate) => {
     if (candidate.id === session.id || candidate.parentID !== session.id) return false
     if (level === undefined) return true
-    const candidateLevel = effectiveLevel(candidate)
+    const candidateLevel = levelOf(context, candidate)
     return candidateLevel === undefined || candidateLevel > level
   })
 }
@@ -145,7 +151,7 @@ function descendantSessions(context: Context, session: SessionInfo): SessionInfo
 
 function levelSessions(context: Context, session: SessionInfo, level: number): SessionInfo[] {
   return familySessions(context, session).filter(
-    (candidate) => candidate.id !== session.id && effectiveLevel(candidate) === level,
+    (candidate) => candidate.id !== session.id && levelOf(context, candidate) === level,
   )
 }
 
@@ -231,7 +237,7 @@ async function changeModel(context: Context, session: SessionInfo): Promise<bool
 // hierarchy checks in team_configure. The written level still drives the
 // agents' own addressing and authority.
 async function changeLevel(context: Context, session: SessionInfo): Promise<boolean> {
-  const current = effectiveLevel(session)
+  const current = levelOf(context, session)
   const level = await chooseLevel(context, current)
   if (level === undefined) return false
   try {
@@ -323,7 +329,7 @@ async function bulkChange(context: Context, session: SessionInfo, kind: "model" 
 
   let levelFilter: number | undefined
   if (scope === "level") {
-    levelFilter = await chooseLevel(context, effectiveLevel(session))
+    levelFilter = await chooseLevel(context, levelOf(context, session))
     if (levelFilter === undefined) return false
   }
   const targets =
@@ -370,7 +376,7 @@ async function bulkChange(context: Context, session: SessionInfo, kind: "model" 
     return ok > 0
   }
 
-  const nextLevel = await chooseLevel(context, effectiveLevel(session))
+  const nextLevel = await chooseLevel(context, levelOf(context, session))
   if (nextLevel === undefined) return false
   const confirmed = await context.ui.dialog.confirm({
     title: "Apply level to multiple sessions?",
@@ -408,7 +414,7 @@ async function pickAction(context: Context, session: SessionInfo): Promise<boole
     context.ui.dialog.set({ size: "xlarge" })
   } catch {}
   const action = await context.ui.dialog.select<string>({
-    title: `${session.title || session.id} · ${levelLabel(effectiveLevel(session))}`,
+    title: `${session.title || session.id} · ${levelLabel(levelOf(context, session))}`,
     placeholder: "Choose an action",
     options: [
       { title: "Open session", value: "open", category: "this session", description: "Switch the TUI to this session." },
@@ -604,7 +610,7 @@ function treeCommand(context: Context): KeymapCommand {
             const priorities = pendingPriorities(pending)
             const facts = [
               sessionStatus(context, session.id),
-              levelLabel(effectiveLevel(session)),
+              levelLabel(levelOf(context, session)),
               session.agent,
               modelLabel(session),
               pending.length > 0 ? `inbox:${pending.length}${priorities.length ? ` (${priorities.join(", ")})` : ""}` : null,
